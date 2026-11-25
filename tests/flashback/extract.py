@@ -28,17 +28,25 @@ FUNCTIONS = {
     # flashback_input.c
     'flashbackHidNewReadings', 'flashbackInputRead', 'flashbackInputResync', 'flashbackInputReset',
     'flashbackInputPoll', 'flashbackInputSample', 'flashbackInputLatest', 'flashbackInputSleepUntil',
+    'flashbackInputSlots', 'flashbackInputCopy',
     # flashback_record.c
     'flashbackWriteAudio', 'flashbackWritePending', 'flashbackWriterThreadMain', 'flashbackDrainWrites',
     'flashbackDrainCaptures', 'flashbackStageSlot', 'flashbackPackFrame', 'flashbackCaptureFrame', 'flashbackPackThreadMain',
     'flashbackFillMissed', 'flashbackPackScreen', 'flashbackForgetFrames', 'flashbackNewRing', 'flashbackCaptureQueue',
-    'flashbackFallingBehind',
+    'flashbackFallingBehind', 'flashbackCaptureNext',
+    # flashback_record.c, a recording's parts (on the tests' fake SD card: stubs_fs.h)
+    'flashbackRecPath', 'flashbackRecDelete', 'flashbackRecBase', 'flashbackRecFullSize', 'flashbackRecMake',
+    'flashbackRecResize', 'flashbackRecGrow', 'flashbackRecDrop', 'flashbackRecDropNext', 'flashbackRecRoom',
+    'flashbackRecOpenStarted', 'flashbackRecStepAhead', 'flashbackRecGrowStep', 'flashbackRecGrowAhead',
+    'flashbackRecAudioIn', 'flashbackRecWriteAudio', 'flashbackRecWriteFrame', 'flashbackRecFinish',
+    'flashbackRecFinishReady', 'flashbackRecStart', 'flashbackRecEnd',
     # flashback_clip.c
     'flashbackPlanClip', 'flashbackPlanSlot', 'flashbackSlotHasTopWhole', 'flashbackSlotHasBottomWhole',
     'flashbackSlotShownFor', 'flashbackMissedOf',
     'flashbackAudioOldest',
     'flashbackAudioBase',
     'flashbackAudioSampleOf', 'flashbackBuildClipInputs', 'flashbackBuildClipIndex', 'flashbackClipTailMax',
+    'flashbackPartTailMax', 'flashbackTailFlush', 'flashbackTailRoom', 'flashbackWritePartTail',
 }
 
 

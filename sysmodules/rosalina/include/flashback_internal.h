@@ -76,6 +76,17 @@ typedef enum FlashbackPriority {
     FLASHBACK_PRIORITY_COUNT,
 } FlashbackPriority;
 
+// What recording keeps. Flashback mode keeps the last g_seconds, round and
+// round a ring file, and saves them as a clip when asked. A recording keeps
+// everything from when recording is turned on until it's turned off, in files
+// of FLASHBACK_PART_SECONDS each (see "Recordings" in flashback_record.c).
+// It's chosen as a clip length: "until stopped" (FlashbackMenu_ChangeLength).
+typedef enum FlashbackMode {
+    FLASHBACK_MODE_FLASHBACK = 0,
+    FLASHBACK_MODE_RECORDING,
+    FLASHBACK_MODE_COUNT,
+} FlashbackMode;
+
 static const u32 g_fpsChoices[] = { 10, 20, 30 };
 #define FLASHBACK_FPS_CHOICES   (sizeof(g_fpsChoices) / sizeof(g_fpsChoices[0]))
 
@@ -86,6 +97,38 @@ static const u32 g_fpsChoices[] = { 10, 20, 30 };
 #define FLASHBACK_MIN_SECONDS       1
 #define FLASHBACK_MAX_SECONDS       600     // 10 minutes
 #define FLASHBACK_DEFAULT_SECONDS   30
+
+// A recording's files ("parts": see "Recordings" in flashback_record.c) last
+// this long each at most, a second more if need be: each one is a clip of its
+// own, of the longest length Flashback mode has, so it stays under the 4 GB
+// a file can be. Flashback Studio plays and exports a recording's parts as one.
+#ifndef FLASHBACK_PART_SECONDS
+#define FLASHBACK_PART_SECONDS      FLASHBACK_MAX_SECONDS
+#endif
+// A recording's first file is made as big as a part can get before anything
+// is recorded. The files after it are made while recording goes on, and grow
+// FLASHBACK_REC_STEP at a time: ahead of their frames, by up to
+// FLASHBACK_REC_AHEAD, while no frames wait to be written. Only if that falls
+// behind does a frame wait for its file to grow. Growing a file holds up the
+// SD card, so a step is small enough for the frames that come meanwhile to
+// wait in staging (see docs/flashback-design.md, "Recordings").
+#ifndef FLASHBACK_REC_STEP
+#define FLASHBACK_REC_STEP          (8 * 1024 * 1024)
+#endif
+#ifndef FLASHBACK_REC_AHEAD
+#define FLASHBACK_REC_AHEAD         (64 * 1024 * 1024)
+#endif
+// The biggest a file can be: 4 GB less one byte on an SD card (FAT32), down to
+// a whole sector.
+#define FLASHBACK_FILE_MAX          0xFFFFFE00ull
+// The inputs' records are kept this much longer than a part lasts, so they're
+// still there when it's finished, while the next part goes on.
+#define FLASHBACK_REC_INPUT_EXTRA_SECONDS   60
+// The recorder's memory a part's inputs and index are written out through.
+#define FLASHBACK_REC_TAIL_BUF      0x10000
+// Parts started, and the ring slot each one starts at, are kept for this many
+// at a time (a power of two): at most two are being written.
+#define FLASHBACK_REC_PARTS_HELD    4
 
 // The recorder's threads (flashback.c).
 extern bool g_threadRunning;
@@ -101,11 +144,13 @@ extern volatile u32  g_wantScreens;
 extern volatile u32  g_wantPriority;
 extern volatile u32  g_wantFpsIdx;
 extern volatile u32  g_wantSeconds;
+extern volatile u32  g_wantMode;
 extern volatile u32  g_saveCombo;
 extern volatile bool g_saveRequested;
 extern volatile bool g_saveFromHotkey;
 extern volatile bool g_saving;
 extern volatile s32  g_lastSaveResult;
+extern volatile u32  g_lastSaveParts, g_lastSaveSeconds;
 extern char g_lastClip[96];
 
 // The recording format (flashback.c).
@@ -114,7 +159,8 @@ extern volatile u32 g_fpsIdx;
 extern volatile u32 g_seconds;
 extern volatile u32 g_screens;
 extern volatile u32 g_priority;            // FlashbackPriority in effect (the top screen's, with one screen)
-extern u32 g_w, g_h, g_fps, g_frames;
+extern volatile u32 g_mode;                // FlashbackMode in effect
+extern u32 g_w, g_h, g_fps, g_frames;      // (g_frames: a clip's, or with a recording, a part's)
 extern u32 g_slotBytes, g_frameOffset, g_memSize;
 extern u32 g_slotStride;
 extern u32 g_botW, g_botH, g_botBytes;     // the bottom screen's frames (0 when it isn't recorded)
@@ -174,6 +220,15 @@ extern u16  *g_missed;          // ...of which because their capture was missed 
 extern u32  *g_slotLen;         // the top screen's frame's size (0: the same as before)
 extern u32  *g_slotBotLen;      // the bottom screen's, after it (0: the same as before, or not recorded)
 extern u8   *g_slotFlags;       // FLASHBACK_FRAME_*
+extern u32  *g_slotOffset;      // a recording's: where the slot is in its part's file (NULL in Flashback mode)
+
+// A recording (flashback_record.c).
+extern volatile u32 g_recParts;         // parts started so far
+extern volatile u32 g_recMissed;        // grid slots missed so far, filled with copies
+extern volatile bool g_recSecondDue;    // the next frame starts a part: capture the second screen with it
+extern volatile bool g_recFull;         // the SD card has no more room for it
+extern u32 g_recTailOffset;             // FLASHBACK_REC_TAIL_BUF in g_mem (flashbackLayout)
+bool flashbackRecGrowAhead(void);
 
 // Audio (flashback_audio.c).
 #define FLASHBACK_AUDIO_FRAME_SAMPLES   160
@@ -225,6 +280,7 @@ extern u32  *g_slotAudioFrame;
 // screenshots need some). A New 3DS takes the most; an Old 3DS stays at the
 // base. (How much cards need, and how these were chosen: see
 // docs/flashback-design.md, "Staging".)
+#define FLASHBACK_STAGE_ENTRIES     512     // frames that can wait at most
 #define FLASHBACK_STAGE_SLOTS_BASE  16
 #define FLASHBACK_STAGE_SLOTS_MAX   128
 #define FLASHBACK_STAGE_SLOTS_MIN   4
@@ -303,7 +359,7 @@ extern u32 g_packedOffset;
 extern FlashbackHuffman *g_huff;    // two: the top screen's, then the bottom screen's
 
 // Inputs (flashback_input.c): a record of them for every grid slot, in a ring
-// of g_frames records in g_mem from g_inputOffset (flashbackLayout).
+// of g_inputFrames records in g_mem from g_inputOffset (flashbackLayout).
 typedef struct FlashbackInput {
     u32 buttons;            // KEY_* held at any time during the frame (KEY_TOUCH: the touch screen)
     s16 circleX, circleY;   // the Circle Pad, as HID reports it (about -156 to 156)
@@ -313,6 +369,7 @@ typedef struct FlashbackInput {
 _Static_assert(sizeof(FlashbackInput) == 16, "an input record is 16 bytes");
 
 extern u32 g_inputOffset;
+extern u32 g_inputFrames;
 
 // Stats (flashback.c).
 extern volatile u32 g_statFpsX10;
@@ -353,6 +410,8 @@ void flashbackInputResync(void);
 void flashbackInputPoll(void);
 void flashbackInputSample(u32 slots);
 void flashbackInputLatest(u32 count, FlashbackInput *dst);
+u32 flashbackInputSlots(void);
+bool flashbackInputCopy(u32 first, u32 count, FlashbackInput *dst);
 void flashbackInputSleepUntil(u64 tick);
 
 // flashback_audio.c
@@ -416,6 +475,18 @@ typedef struct FlashbackClipPlan {
 FlashbackClipPlan flashbackPlanClip(void);
 u32 flashbackClipTailMax(u32 frames);
 s32 flashbackSave(void);
+
+// What a recording's part is made of, as its inputs and index are written
+// (flashbackWritePartTail).
+typedef struct FlashbackPartTail {
+    u32 dataEnd;                // where its frames end in its file
+    u32 firstSlot, endSlot;     // its ring slots, firstSlot up to (not including) endSlot, round the ring
+    u32 gridFirst;              // the grid slot it starts at: its first frame's inputs (see flashbackInputCopy)
+    u32 audioFirst, audioEnd;   // the audio frames in its audio ring, audioFirst up to audioEnd
+    u32 audioMissed, audioFull; // of all audio frames, the ones missed while it was recorded (see FlashbackClipAudioInfo)
+} FlashbackPartTail;
+u32 flashbackPartTailMax(void);
+u32 flashbackWritePartTail(IFile *file, const FlashbackPartTail *t);
 
 // flashback_menu.c
 void flashbackLoadSettings(void);

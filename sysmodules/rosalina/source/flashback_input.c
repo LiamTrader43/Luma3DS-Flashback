@@ -45,10 +45,11 @@
 // thread goes through the ones it hasn't seen every grid slot, and every
 // FLASHBACK_INPUT_POLL_MS while it waits for the next one.
 //
-// The records go round a ring of g_frames of them, one per grid slot since the
-// ring started. Every grid slot after the ring's first frame is a frame of the
-// clip or a copy, so the newest records line up with the clip's frames: a save
-// keeps the last ones (flashbackInputLatest).
+// The records go round a ring of g_inputFrames of them, one per grid slot since
+// the ring started. Every grid slot after the ring's first frame is a frame of
+// the clip or a copy, so the newest records line up with the clip's frames: a
+// save keeps the last ones (flashbackInputLatest). A recording's part keeps
+// the ones from the grid slot it started at (flashbackInputCopy).
 
 // How often the recorder thread looks at HID's readings while it waits for
 // the next grid slot: a tap lasts tens of milliseconds, so none goes by unseen.
@@ -64,7 +65,7 @@
 #define FLASHBACK_HID_TOUCH_READINGS    50  // 2 words each: x | y << 16, touched
 
 u32 g_inputOffset;                          // the ring, in g_mem (flashbackLayout)
-static u32 g_inputCount;                    // records since the ring started
+static volatile u32 g_inputCount;           // records since the ring started (grid slots)
 static FlashbackInput g_inputNow;           // the inputs since the last record (buttons held in any reading)
 static FlashbackInput g_inputNewest;        // HID's newest readings (where the next record starts from)
 static u64 g_hidPadTick, g_hidTouchTick;    // the newest readings seen...
@@ -171,7 +172,7 @@ void flashbackInputSample(u32 slots)
     FlashbackInput *ring = (FlashbackInput *)(g_mem + g_inputOffset);
     for (u32 i = 0; i < slots; i++, g_inputCount++)
     {
-        ring[g_inputCount % g_frames] = g_inputNow;
+        ring[g_inputCount % g_inputFrames] = g_inputNow;
         g_inputNow = g_inputNewest;
     }
 }
@@ -181,11 +182,32 @@ void flashbackInputSample(u32 slots)
 void flashbackInputLatest(u32 count, FlashbackInput *dst)
 {
     const FlashbackInput *ring = (const FlashbackInput *)(g_mem + g_inputOffset);
-    u32 have = g_inputCount < g_frames ? g_inputCount : g_frames;
+    u32 have = g_inputCount < g_inputFrames ? g_inputCount : g_inputFrames;
     u32 none = count > have ? count - have : 0;
     memset(dst, 0, none * sizeof(*dst));
     for (u32 i = none; i < count; i++)
-        dst[i] = ring[(g_inputCount - count + i) % g_frames];
+        dst[i] = ring[(g_inputCount - count + i) % g_inputFrames];
+}
+
+// Grid slots recorded since the ring started: the next one's record is this one.
+u32 flashbackInputSlots(void)
+{
+    return g_inputCount;
+}
+
+// Records 'first' to 'first' + 'count' - 1 (counting since the ring started)
+// into 'dst', for a recording's part being finished on the writer thread
+// (flashbackWritePartTail) while the capture thread adds the next part's.
+// Returns false if they aren't all there: not recorded yet, or some no
+// longer held (one may have been replaced as it was copied).
+bool flashbackInputCopy(u32 first, u32 count, FlashbackInput *dst)
+{
+    const FlashbackInput *ring = (const FlashbackInput *)(g_mem + g_inputOffset);
+    for (u32 i = 0; i < count; i++)
+        dst[i] = ring[(first + i) % g_inputFrames];
+    __sync_synchronize();   // (the records read before how many there are now)
+    u32 now = g_inputCount;
+    return now - first >= count && now - first < g_inputFrames;
 }
 
 // Sleeps until 'tick', looking at HID's readings every FLASHBACK_INPUT_POLL_MS

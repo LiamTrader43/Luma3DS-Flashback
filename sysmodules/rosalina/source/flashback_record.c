@@ -31,7 +31,9 @@
 #include <string.h>
 #include "flashback_internal.h"
 #include "csvc.h"
+#include "fmt.h"
 #include "menu.h"
+#include "utils.h"
 
 // Work memory (staging for frames and audio, and a capture buffer), allocated
 // from the SYSTEM region when recording starts, never from the running game,
@@ -62,6 +64,7 @@ u16  *g_missed;
 u32  *g_slotLen;
 u32  *g_slotBotLen;
 u8   *g_slotFlags;
+u32  *g_slotOffset;
 
 // Staged frames are packed one after another, each taking only what it
 // compressed to (rounded up to FLASHBACK_STAGE_ALIGN), and staging is used
@@ -79,13 +82,13 @@ u8   *g_slotFlags;
 #ifndef FLASHBACK_STAGE_ALIGN
 #define FLASHBACK_STAGE_ALIGN       0x1000      // a page; a multiple of the SD sector (writes are rounded up to whole ones)
 #endif
-#define FLASHBACK_STAGE_ENTRIES     512         // frames that can wait at most
-u32 g_stageSlots;                       // staging size, in uncompressed frames (flashbackStart)
+u32 g_stageSlots;                      // staging size, in uncompressed frames (flashbackStart)
 u32 g_stageBytes;                       // ...and in bytes (flashbackLayout)
 static u32 g_stageHead;                 // where the frame after the newest staged one may go (packer thread)
 static u32 g_stageOff[FLASHBACK_STAGE_ENTRIES];      // where each staged frame starts in staging
 static u32 g_stageRingIdx[FLASHBACK_STAGE_ENTRIES];  // ring slot of each staged frame
 static u32 g_stageLen[FLASHBACK_STAGE_ENTRIES];      // bytes to write for each staged frame
+static u32 g_stagePart[FLASHBACK_STAGE_ENTRIES];     // the part of a recording each staged frame is in
 static volatile u32 g_stageProduced;    // frames staged (packer thread)
 static volatile u32 g_stageConsumed;    // frames written or given up on (writer thread)
 volatile bool g_writeFailed;            // a ring write failed (writer -> capture thread)
@@ -101,15 +104,12 @@ static u32 g_capAudioFrame[FLASHBACK_CAPTURE_BUFS_MAX];    // where the audio wa
 static u32 g_capMissedBefore[FLASHBACK_CAPTURE_BUFS_MAX];  // grid slots missed just before it (copies of the frame before)
 static u8 g_capSecBuf[FLASHBACK_CAPTURE_BUFS_MAX];         // which of its buffers the second screen was captured into with it
                                                            // (FLASHBACK_NO_BUFFER: it wasn't)
+static u32 g_capPart[FLASHBACK_CAPTURE_BUFS_MAX];          // the part of a recording it's in
 static u64 g_capTicks[FLASHBACK_CAPTURE_BUFS_MAX];         // how long each capture took (stats)
 static volatile u32 g_capTicksTotal;    // all captures' time, wrapping (stats: compressing leaves it out)
 u32 g_pendingMissed;                    // capture thread: grid slots missed since the last capture
 u64 g_capWaited;                        // how long the last capture slept, waiting out a buffer swap (flashbackCapture)
 LightEvent g_packEvent;                 // signaled when a frame is captured
-
-// ---------------------------------------------------------------------------
-// Ring file
-// ---------------------------------------------------------------------------
 
 Result flashbackCreateDirectory(FS_Archive archive, const char *path)
 {
@@ -117,9 +117,545 @@ Result flashbackCreateDirectory(FS_Archive archive, const char *path)
     return (u32)res == 0xC82044BE ? 0 : res; // already exists
 }
 
+// ---------------------------------------------------------------------------
+// Recordings
+// ---------------------------------------------------------------------------
+//
+// With a recording (FLASHBACK_MODE_RECORDING), nothing goes round: everything
+// is kept, from when recording is turned on until it's turned off, in files of
+// FLASHBACK_PART_SECONDS each at most, "parts" (<name>_part01.flb,
+// _part02.flb, ...). Each one is a clip like the ones a save makes (see
+// flashback_clip.c), and Flashback Studio plays and exports them one after
+// another. Unlike the ring's, a part's frames don't each have a slot of their
+// own in its file: they're written one after another, each from the next
+// 512-byte boundary, so a part takes the room its frames do and no more
+// (about half a ring's), and its index says where each one is. On the SD
+// cards tried, frames written that way took less time, and fewer were
+// dropped, than in slots (see docs/flashback-design.md, "Recordings").
+//
+// A file's room is made before its frames need it: growing a file holds up the
+// SD card, for seconds at times, more than an Old 3DS's staging can wait out.
+// The first part's file is made as big as a part can get before anything is
+// recorded (flashbackRecStart), as the ring is. The next part's is made while
+// a part is written, and it and the part being written grow
+// FLASHBACK_REC_STEP at a time, ahead of their frames, whenever the writer has
+// nothing to write (flashbackRecGrowAhead). Only if that falls behind does a
+// frame wait for its file to grow (flashbackRecRoom). A part's file ends up
+// as big as its frames, inputs and index: flashbackWritePartTail trims it.
+//
+// The next part starts without a pause: once a part has lasted its length, the
+// capture thread starts the next one with a frame it captures both screens for
+// (flashbackCaptureNext). The packer stores that frame's screens whole, as a
+// clip starts, and the writer writes it and the ones after it to the next
+// part's file, and finishes the part before it (its inputs, index and trailer:
+// flashbackRecFinishReady) while the frames after it wait in staging. What's
+// known about the ring's slots, and the inputs' records, are kept long enough
+// for that: for a part and the slots that can be waiting after it (see
+// flashbackLayout).
+//
+// Each part has its audio ring at the start of its file, as a clip does, with
+// the audio from where its first frame was captured to where the next part's
+// was; an audio chunk around where a part starts goes in both. Which parts a
+// chunk goes in is only known once it's known that no part starts before its
+// end: the capture thread says up to where that is (g_recAudioSettled, after
+// each frame), and the writer writes a chunk only then.
+
+// Parts started (capture thread): part p starts with the frame captured at
+// audio frame g_recPartAudio[p % FLASHBACK_REC_PARTS_HELD] and grid slot
+// g_recPartGrid[...]; none starts before audio frame g_recAudioSettled.
+volatile u32 g_recParts;
+static u32 g_recPartAudio[FLASHBACK_REC_PARTS_HELD];
+static u32 g_recPartGrid[FLASHBACK_REC_PARTS_HELD];
+static volatile u32 g_recAudioSettled;
+static u32 g_recPartTries;              // frames captured since the next part was due, without the second screen
+volatile bool g_recSecondDue;           // (see flashbackCapture)
+
+// The packer: the part of the frame it packed last, and the ring slot each part
+// starts at (g_recPartSlot[p % FLASHBACK_REC_PARTS_HELD]). And the grid slots
+// missed so far (copies), for the Flashback screen.
+static u32 g_packPart;
+static u32 g_recPartSlot[FLASHBACK_REC_PARTS_HELD];
+volatile u32 g_recMissed;
+
+// The writer: the parts' files, while they're open...
+typedef struct FlashbackRecPart {
+    IFile file;
+    u64 size;                   // the file's size (see flashbackRecRoom)
+    u32 pos;                    // where its next frame goes
+    u32 audioFirst, audioEnd;   // the audio frames written to it (none: both 0)
+    u32 audioMissed, audioFull; // g_audioMissed and g_audioFull as it was made
+} FlashbackRecPart;
+static FlashbackRecPart g_recPart[2];   // part p's at p % 2: parts g_recDone to g_recOpened - 1 are open
+static u32 g_recOpened;                 // parts whose files were opened (or couldn't be made)
+static volatile u32 g_recDone;          // parts finished
+static volatile u32 g_recVideoPart;     // the part of the last frame written: the ones before it have all of theirs
+static u32 g_recTailMax;                // the room a part's inputs and index can take (flashbackPartTailMax)
+volatile bool g_recFull;
+// ...the next part's file, made ahead of it (g_recNextFor: that part + 1; 0:
+// none), whether making room ahead is over (a step failed: the SD card is
+// nearly full), and whether the writer is taking a step (see flashbackStop)...
+static FlashbackRecPart g_recNext;
+static u32 g_recNextFor;
+static bool g_recNoRoom;
+static volatile bool g_recGrowing;
+// ...the recording's name (its files' but for "_partNN.flb"), and the parts
+// finished as clips, their frames, and the ones that couldn't be.
+static char g_recName[64];
+static u32 g_recSaved, g_recSavedFrames, g_recLost;
+
+static void flashbackRecPath(char *out, u32 part)
+{
+    sprintf(out, "%s_part%02lu.flb", g_recName, (unsigned long)(part + 1));
+}
+
+static void flashbackRecDelete(u32 part)
+{
+    char path[96];
+    FS_Archive archive;
+    flashbackRecPath(path, part);
+    if (R_SUCCEEDED(FSUSER_OpenArchive(&archive, ARCHIVE_SDMC, fsMakePath(PATH_EMPTY, ""))))
+    {
+        FSUSER_DeleteFile(archive, fsMakePath(PATH_ASCII, path));
+        FSUSER_CloseArchive(archive);
+    }
+}
+
+// The room a part's file has at least: its audio ring, and room for its inputs
+// and index (flashbackPartTailMax).
+static inline u64 flashbackRecBase(void)
+{
+    return (u64)g_videoOffset + g_recTailMax;
+}
+
+// The most room a part's file can need: as well, a frame's room for each ring
+// slot a part can have (all but one: see the check in flashbackPackFrame). (At
+// most what a file can be: in practice it stays under that, see
+// flashbackRingSlots.)
+static u64 flashbackRecFullSize(void)
+{
+    u64 size = flashbackRecBase() + (u64)(g_ringSlots - 1) * g_slotStride;
+    return size < FLASHBACK_FILE_MAX ? size : FLASHBACK_FILE_MAX;
+}
+
+// Makes part 'part's file, empty, as 'p' (writer thread, and
+// flashbackRecStart for the first). Returns false if it couldn't be made.
+static bool flashbackRecMake(FlashbackRecPart *p, u32 part)
+{
+    char path[96];
+    FS_Archive archive;
+    memset(p, 0, sizeof(*p));
+    flashbackRecPath(path, part);
+    if (R_FAILED(FSUSER_OpenArchive(&archive, ARCHIVE_SDMC, fsMakePath(PATH_EMPTY, ""))))
+        return false;
+    Result res = IFile_OpenFromArchive(&p->file, archive, fsMakePath(PATH_ASCII, path), FS_OPEN_CREATE | FS_OPEN_WRITE);
+    FSUSER_CloseArchive(archive);
+    if (R_FAILED(res))
+        return false;
+    FSFILE_SetPriority(p->file.handle, FLASHBACK_FS_PRIORITY);     // (behind the game's reads, as the ring)
+    return true;
+}
+
+// Sets part file 'p's size (writer thread, and flashbackRecStart).
+static bool flashbackRecResize(FlashbackRecPart *p, u64 size)
+{
+    if (R_FAILED(IFile_SetSize(&p->file, size)))
+        return false;
+    p->size = size;
+    return true;
+}
+
+// Gives part file 'p' 'want' bytes, or with the SD card nearly full, as much
+// as it has room for of 'need' (at least) rounded up to a megabyte, or just
+// 'need'. Returns false if there's no room even for that.
+static bool flashbackRecGrow(FlashbackRecPart *p, u64 want, u64 need)
+{
+    u64 mb = (need + 0xFFFFF) & ~0xFFFFFull;
+    if (want < need)
+        want = need;
+    return flashbackRecResize(p, want) || (mb < want && flashbackRecResize(p, mb)) ||
+           (need < mb && need < want && flashbackRecResize(p, need));
+}
+
+// Closes part file 'p', part 'part's, and deletes it.
+static void flashbackRecDrop(FlashbackRecPart *p, u32 part)
+{
+    IFile_Close(&p->file);
+    flashbackRecDelete(part);
+}
+
+// Gives up the next part's file made ahead, if there is one: the recording
+// ends, or the SD card is nearly full and the part being written needs its
+// room. Then no more room is made ahead (the part's file is made when it
+// starts, if there's room for it then).
+static void flashbackRecDropNext(void)
+{
+    if (g_recNextFor != 0)
+        flashbackRecDrop(&g_recNext, g_recNextFor - 1);
+    g_recNextFor = 0;
+    g_recNoRoom = true;
+}
+
+// Makes sure part file 'p' has room for 'len' more bytes of frames, and its
+// inputs and index after them (writer thread). Mostly it has: room is made
+// ahead (flashbackRecGrowAhead). If not, the frame waits for a step now. With
+// the SD card nearly full, the next part's file made ahead is given up for it.
+// Returns false if there's no room for it.
+static bool flashbackRecRoom(FlashbackRecPart *p, u32 len)
+{
+    u64 need = (u64)p->pos + len + g_recTailMax;
+    if (need <= p->size)
+        return true;
+    u64 want = p->size + FLASHBACK_REC_STEP, full = flashbackRecFullSize();
+    if (want > full)
+        want = full;
+    if (flashbackRecGrow(p, want, need))
+        return true;
+    bool next = g_recNextFor != 0;
+    flashbackRecDropNext();
+    return next && flashbackRecGrow(p, want, need);
+}
+
+// Opens the files of the parts started that the writer hasn't opened yet, two
+// open at most (writer thread): the one made ahead for it, or else one made
+// now (then its frames wait for that). Either way, with room for at least a
+// step of frames. The audio and frames of a part whose file couldn't be made
+// aren't written, and recording stops: the SD card is full.
+static void flashbackRecOpenStarted(void)
+{
+    while (!g_writeFailed && g_recOpened < g_recParts && g_recOpened - g_recDone < 2)
+    {
+        u32 part = g_recOpened;
+        FlashbackRecPart *p = &g_recPart[part % 2];
+        bool ok = true;
+        if (g_recNextFor == part + 1)
+        {
+            *p = g_recNext;
+            g_recNextFor = 0;
+        }
+        else
+            ok = flashbackRecMake(p, part);
+        u64 base = flashbackRecBase(), want = base + FLASHBACK_REC_STEP, full = flashbackRecFullSize();
+        if (want > full)
+            want = full;
+        if (ok && p->size < want && !flashbackRecGrow(p, want, base))
+        {
+            flashbackRecDrop(p, part);
+            ok = false;
+        }
+        if (!ok)
+        {
+            g_recFull = true;
+            g_writeFailed = true;
+            return;
+        }
+        p->pos = g_videoOffset;
+        p->audioFirst = p->audioEnd = 0;
+        p->audioMissed = g_audioMissed;
+        p->audioFull = g_audioFull;
+        g_recOpened++;
+    }
+}
+
+// A step of room for part file 'p', up to 'want' bytes (writer thread). If the
+// SD card has no room for it, room is no longer made ahead.
+static void flashbackRecStepAhead(FlashbackRecPart *p, u64 want)
+{
+    u64 size = p->size + FLASHBACK_REC_STEP < want ? p->size + FLASHBACK_REC_STEP : want;
+    if (!flashbackRecResize(p, size))
+        g_recNoRoom = true;
+}
+
+// Takes a step of room ahead, if one's due (see flashbackRecGrowAhead).
+static bool flashbackRecGrowStep(void)
+{
+    u64 full = flashbackRecFullSize();
+    u32 opened = g_recOpened, parts = g_recParts;
+
+    // The part being written: FLASHBACK_REC_AHEAD past its frames.
+    if (opened > g_recDone)
+    {
+        FlashbackRecPart *p = &g_recPart[(opened - 1) % 2];
+        u64 want = (u64)p->pos + g_recTailMax + FLASHBACK_REC_AHEAD;
+        if (want > full)
+            want = full;
+        if (p->size < want)
+        {
+            flashbackRecStepAhead(p, want);
+            return true;
+        }
+    }
+
+    // The next part's file, once the part being written is the only one open:
+    // made, then given its audio ring, its index's room and
+    // FLASHBACK_REC_AHEAD of frames.
+    if (opened != parts || opened - g_recDone != 1)
+        return false;
+    if (g_recNextFor != opened + 1)
+    {
+        if (flashbackRecMake(&g_recNext, opened))
+            g_recNextFor = opened + 1;
+        else
+            g_recNoRoom = true;
+        return true;
+    }
+    u64 want = flashbackRecBase() + FLASHBACK_REC_AHEAD;
+    if (want > full)
+        want = full;
+    if (g_recNext.size >= want)
+        return false;
+    flashbackRecStepAhead(&g_recNext, want);
+    return true;
+}
+
+// While a recording's writer has nothing to write (writer thread): a step of
+// making room ahead of the frames, if one's due (flashbackRecGrowStep).
+// Returns whether it took one: the writer then writes whatever came
+// meanwhile, and asks again. Not once the recording is stopping: its files
+// are being finished (flashbackStop waits for a step under way).
+bool flashbackRecGrowAhead(void)
+{
+    g_recGrowing = true;
+    __sync_synchronize();   // (said before it looks: see flashbackStop)
+    bool stepped = g_mode == FLASHBACK_MODE_RECORDING && g_active && !preTerminationRequested && !g_writeFailed &&
+                   !g_recNoRoom && g_recAudioSettled != UINT32_MAX && g_stageProduced == g_stageConsumed &&
+                   flashbackRecGrowStep();
+    __sync_synchronize();
+    g_recGrowing = false;
+    return stepped;
+}
+
+// Whether audio frames 'first' to 'first' + 'n' - 1 go in part 'p' (of
+// 'parts' started): they're from its first frame's on, and before the next
+// part's.
+static bool flashbackRecAudioIn(u32 p, u32 parts, u32 first, u32 n)
+{
+    return (p == 0 || first + n > g_recPartAudio[p % FLASHBACK_REC_PARTS_HELD]) &&
+           (p + 1 >= parts || first < g_recPartAudio[(p + 1) % FLASHBACK_REC_PARTS_HELD]);
+}
+
+// Writes audio frames 'first' to 'first' + 'n' - 1, 'len' bytes from 'src', to
+// the parts they go in, at 'pos' in their audio rings. Returns false if that
+// can't be done yet: a part may yet start before they end, or one they go in
+// has no file yet. *ok says whether the writes went well.
+static bool flashbackRecWriteAudio(const u8 *src, u32 len, u64 pos, u32 first, u32 n, bool *ok)
+{
+    u32 settled = g_recAudioSettled;
+    __sync_synchronize();   // (the parts started before it, as the capture thread left them)
+    u32 parts = g_recParts;
+    if (first + n > settled)
+        return false;
+    for (u32 p = g_recDone; p < parts; p++)
+        if (p >= g_recOpened && flashbackRecAudioIn(p, parts, first, n))
+            return false;
+
+    *ok = true;
+    for (u32 p = g_recDone; p < g_recOpened; p++)
+    {
+        if (!flashbackRecAudioIn(p, parts, first, n))
+            continue;
+        FlashbackRecPart *part = &g_recPart[p % 2];
+        u64 total;
+        part->file.pos = pos;
+        if (R_FAILED(IFile_Write(&part->file, &total, src, len, 0)) || total != len)
+        {
+            *ok = false;
+            continue;
+        }
+        if (part->audioEnd == 0)
+            part->audioFirst = first;
+        part->audioEnd = first + n;
+    }
+    return true;
+}
+
+// Writes the staged frame 'e' to its part's file, after the frames before it
+// (writer thread). A frame of the next part means the part before has all its
+// frames written (g_recVideoPart). After a failed write (or with the SD card
+// full), frames are only discarded.
+static void flashbackRecWriteFrame(u32 e)
+{
+    u32 part = g_stagePart[e];
+    if (part != g_recVideoPart)
+    {
+        __sync_synchronize();   // (the frames before it written, before it's said: flashbackDrainWrites)
+        g_recVideoPart = part;
+    }
+    if (g_writeFailed)
+        return;
+    if (part >= g_recOpened)
+    {
+        g_writeFailed = true;   // (never: its file is made as it starts)
+        return;
+    }
+
+    FlashbackRecPart *p = &g_recPart[part % 2];
+    u32 len = (g_stageLen[e] + 511) & ~511;     // (within the frame's space in staging: see FLASHBACK_STAGE_ALIGN)
+    if (len > g_slotStride)
+        len = g_slotStride;
+    u64 t0 = svcGetSystemTick(), total;
+    if (!flashbackRecRoom(p, len))
+    {
+        g_recFull = true;
+        g_writeFailed = true;
+        return;
+    }
+    p->file.pos = p->pos;
+    if (R_FAILED(IFile_Write(&p->file, &total, g_mem + g_stageOff[e], len, 0)) || total != len)
+    {
+        g_writeFailed = true;
+        return;
+    }
+    g_slotOffset[g_stageRingIdx[e]] = p->pos;
+    p->pos += len;
+    g_writeTotalUs += (u32)((svcGetSystemTick() - t0) * 1000000 / SYSCLOCK_ARM11);
+    g_writeTotalFrames++;
+}
+
+// Finishes part 'part', whose ring slots end before 'endSlot' (writer thread,
+// or flashbackStop's once the writer is idle): writes its inputs, index and
+// trailer after its frames, which makes it a clip (flashbackWritePartTail),
+// and closes it. A part without frames is deleted, and so is one that couldn't
+// be finished (it can't be read without its index): a write failed, and
+// recording stops, as after any failed write.
+static void flashbackRecFinish(u32 part, u32 endSlot)
+{
+    if (part < g_recOpened)
+    {
+        FlashbackRecPart *p = &g_recPart[part % 2];
+        FlashbackPartTail t = {
+            .dataEnd = p->pos,
+            .firstSlot = g_recPartSlot[part % FLASHBACK_REC_PARTS_HELD],
+            .endSlot = endSlot,
+            .gridFirst = g_recPartGrid[part % FLASHBACK_REC_PARTS_HELD],
+            .audioFirst = p->audioFirst,
+            .audioEnd = p->audioEnd,
+            .audioMissed = g_audioMissed - p->audioMissed,
+            .audioFull = g_audioFull - p->audioFull,
+        };
+        bool empty = t.firstSlot == endSlot;
+        u32 frames = empty ? 0 : flashbackWritePartTail(&p->file, &t);
+        IFile_Close(&p->file);
+        if (frames == 0)
+        {
+            flashbackRecDelete(part);
+            if (!empty)
+            {
+                g_recLost++;
+                g_writeFailed = true;
+            }
+        }
+        else
+        {
+            g_recSaved++;
+            g_recSavedFrames += frames;
+        }
+    }
+    __sync_synchronize();   // (done with the part, before it's said)
+    g_recDone = part + 1;
+    if (g_recOpened < g_recDone)
+        g_recOpened = g_recDone;    // (one whose file couldn't be made)
+}
+
+// Finishes the oldest open part once all its frames are written (the next
+// part's have started), and all its audio: up to where the next part's first
+// frame was captured. Returns whether it did (writer thread).
+static bool flashbackRecFinishReady(void)
+{
+    u32 part = g_recDone;
+    if (part >= g_recVideoPart)
+        return false;
+    if (g_audio && g_audioFlushed < g_recPartAudio[(part + 1) % FLASHBACK_REC_PARTS_HELD] && !g_writeFailed)
+        return false;
+    flashbackRecFinish(part, g_recPartSlot[(part + 1) % FLASHBACK_REC_PARTS_HELD]);
+    return true;
+}
+
+// Starts a recording (flashbackStart): names it after the time, and makes its
+// first part's file. The ring file isn't used, so it's deleted: its room on
+// the SD card is the recording's now.
+static Result flashbackRecStart(FS_Archive archive)
+{
+    char dateTimeStr[32];
+    FSUSER_DeleteFile(archive, fsMakePath(PATH_ASCII, FLASHBACK_RING_FILE));
+    dateTimeToString(dateTimeStr, osGetTime(), true);
+    sprintf(g_recName, FLASHBACK_DIR "/rec_%s", dateTimeStr);
+
+    // No part started until its file is ready: the writer thread runs all the
+    // while, and would make part 0's file itself on seeing a part started that
+    // isn't open (a second open of the same file, counted as a second part).
+    g_recParts = 0;
+    g_recPartAudio[0] = 0;
+    g_recPartGrid[0] = 0;
+    g_recAudioSettled = 0;
+    g_recPartTries = 0;
+    g_recSecondDue = false;
+    g_packPart = 0;
+    g_recPartSlot[0] = 0;
+    g_recMissed = 0;
+    g_recOpened = 0;
+    g_recDone = 0;
+    g_recVideoPart = 0;
+    g_recFull = false;
+    g_recSaved = g_recSavedFrames = g_recLost = 0;
+    g_recNextFor = 0;
+    g_recNoRoom = false;
+    g_recTailMax = (flashbackPartTailMax() + 511) & ~511;
+
+    // The first part's file, as big as a part can get, so that its frames
+    // never wait for room: made now, before anything's recorded, as the ring
+    // is. (Near a full SD card, with what room there is, which then grows as
+    // the frames need it.)
+    u64 base = flashbackRecBase(), full = flashbackRecFullSize();
+    FlashbackRecPart *p = &g_recPart[0];
+    bool ok = flashbackRecMake(p, 0);
+    if (ok && !flashbackRecResize(p, full) &&
+        !flashbackRecGrow(p, base + FLASHBACK_REC_STEP < full ? base + FLASHBACK_REC_STEP : full, base))
+    {
+        flashbackRecDrop(p, 0);
+        ok = false;
+    }
+    if (!ok)
+        return -1;
+    p->pos = g_videoOffset;
+    p->audioMissed = g_audioMissed;
+    p->audioFull = g_audioFull;
+    g_recOpened = 1;
+    __sync_synchronize();   // (opened before it's started: see above)
+    g_recParts = 1;
+    return 0;
+}
+
+// Ends a recording (flashbackStop, with every frame and all the audio
+// written): finishes the parts still open, and says how it went on the
+// Flashback screen (g_lastSaveResult: frames saved, 0 if none were
+// recorded, or -3 if a part couldn't be finished).
+static void flashbackRecEnd(void)
+{
+    while (g_recDone < g_recOpened)
+    {
+        u32 part = g_recDone;
+        flashbackRecFinish(part, part + 1 < g_recParts ? g_recPartSlot[(part + 1) % FLASHBACK_REC_PARTS_HELD] : g_head);
+    }
+    flashbackRecDropNext();     // (a part that never started)
+    g_lastSaveParts = g_recSaved;
+    g_lastSaveSeconds = g_recSavedFrames / g_fps;
+    g_lastSaveResult = g_recLost != 0 ? -3 : (s32)g_recSavedFrames;
+    if (g_recSaved != 0)
+    {
+        char path[96];
+        flashbackRecPath(path, 0);
+        strcpy(g_lastClip, path + sizeof(FLASHBACK_DIR));   // (the name, without the folder)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Ring file
+// ---------------------------------------------------------------------------
+
 // Writes the next whole chunk of staged audio to the audio ring, or with
 // 'unfinished', the frames of an unfinished chunk too (for a save; the chunk is
-// written again once it's complete). Returns false if there was nothing to write.
+// written again once it's complete). Returns false if there was nothing to write
+// (with a recording: nothing that can be written yet, see "Recordings").
 static bool flashbackWriteAudio(bool unfinished)
 {
     if (!g_audio)
@@ -135,13 +671,24 @@ static bool flashbackWriteAudio(bool unfinished)
     if (!g_writeFailed)
     {
         u64 total;
+        bool ok = true;
         // (An unfinished chunk rounded up to whole sectors also overwrites the
         // start of the chunk's next frames: the ring's oldest audio, outside
         // any clip, and rewritten anyway once the chunk is complete.)
         u32 len = (n * FLASHBACK_AUDIO_FRAME_BYTES + 511) & ~511;
         const u8 *src = g_mem + g_audioStageOffset + (consumed % g_audioStageFrames) * FLASHBACK_AUDIO_FRAME_BYTES;
-        g_ring.pos = (u64)(consumed % g_audioCapFrames) * FLASHBACK_AUDIO_FRAME_BYTES;
-        if (R_FAILED(IFile_Write(&g_ring, &total, src, len, 0)) || total != len)
+        u64 pos = (u64)(consumed % g_audioCapFrames) * FLASHBACK_AUDIO_FRAME_BYTES;
+        if (g_mode == FLASHBACK_MODE_RECORDING)
+        {
+            if (!flashbackRecWriteAudio(src, len, pos, consumed, n, &ok))
+                return false;
+        }
+        else
+        {
+            g_ring.pos = pos;
+            ok = R_SUCCEEDED(IFile_Write(&g_ring, &total, src, len, 0)) && total == len;
+        }
+        if (!ok)
             g_writeFailed = true;
     }
 
@@ -157,11 +704,18 @@ static bool flashbackWriteAudio(bool unfinished)
 // never has to read back a partially covered one. Staged audio goes first: its
 // writes are small and its staging is the smaller margin. Runs on the writer
 // thread, or inline as frames are packed if the writer couldn't be started.
+// (A recording's frames go to their part's file instead, and its parts' files
+// are made and finished here too: see "Recordings".)
 static void flashbackWritePending(void)
 {
+    bool recording = g_mode == FLASHBACK_MODE_RECORDING;
     for (;;)
     {
+        if (recording)
+            flashbackRecOpenStarted();
         if (flashbackWriteAudio(g_audioFlushRequest))
+            continue;
+        if (recording && flashbackRecFinishReady())
             continue;
 
         u32 consumed = g_stageConsumed;
@@ -173,7 +727,9 @@ static void flashbackWritePending(void)
 
         // After a failure, frames are only discarded, so the capture thread
         // can stop recording without waiting on a broken card.
-        if (!g_writeFailed)
+        if (recording)
+            flashbackRecWriteFrame(e);
+        else if (!g_writeFailed)
         {
             u64 total;
             u32 len = (g_stageLen[e] + 511) & ~511;     // (within the frame's space in staging: see FLASHBACK_STAGE_ALIGN)
@@ -198,18 +754,26 @@ static void flashbackWritePending(void)
 
 void flashbackWriterThreadMain(void)
 {
-    // Keep going after termination is requested until everything staged is
-    // written; the capture thread waits for that before closing the ring file.
-    while (!preTerminationRequested || g_stageProduced != g_stageConsumed)
+    // Keep going after termination is requested until recording has stopped
+    // (flashbackStop): the capture thread waits for everything staged to be
+    // written before closing the ring file, or finishing a recording's files.
+    while (!preTerminationRequested || g_active || g_stageProduced != g_stageConsumed)
     {
         LightEvent_WaitTimeout(&g_writeEvent, 100 * 1000 * 1000LL);
         flashbackWritePending();
+        // (A recording's files: room made ahead of the frames, a step at a
+        // time, while there's nothing to write; the frames that came during a
+        // step are written before the next.)
+        while (flashbackRecGrowAhead())
+            flashbackWritePending();
     }
 }
 
 // Waits until every staged frame (and audio, unfinished chunk included) has
 // been written, so the ring file and the staging memory can be used or freed
 // by the capture thread. Audio capture must be paused (flashbackAudioPause).
+// (With a recording, also until every part before the last frame's is
+// finished: the writer is done with them.)
 void flashbackDrainWrites(void)
 {
     g_audioFlushRequest = true;
@@ -217,7 +781,8 @@ void flashbackDrainWrites(void)
         flashbackWritePending();
     else
     {
-        while (g_stageProduced != g_stageConsumed || g_audioFlushed != g_audioProduced)
+        while (g_stageProduced != g_stageConsumed || g_audioFlushed != g_audioProduced ||
+               (g_mode == FLASHBACK_MODE_RECORDING && g_recDone < g_recVideoPart))
         {
             LightEvent_Signal(&g_writeEvent);
             svcSleepThread(1 * 1000 * 1000LL);
@@ -326,7 +891,7 @@ Result flashbackStart(void)
     {
         res = flashbackCreateDirectory(archive, FLASHBACK_DIR);
         if (R_SUCCEEDED(res))
-            res = flashbackOpenRing(archive);
+            res = g_mode == FLASHBACK_MODE_RECORDING ? flashbackRecStart(archive) : flashbackOpenRing(archive);
         FSUSER_CloseArchive(archive);
     }
 
@@ -405,6 +970,7 @@ void flashbackNewRing(void)
 {
     g_head = 0;
     g_count = 0;
+    g_packPart = 0;
     memset(g_repeat, 0, g_ringSlots * sizeof(*g_repeat));
     memset(g_missed, 0, g_ringSlots * sizeof(*g_missed));
     flashbackForgetFrames();
@@ -456,15 +1022,33 @@ void flashbackDrainCaptures(void)
     g_pendingMissed = 0;
 }
 
+// (A recording ends here: once everything is written, its last part is
+// finished, and any before it that weren't yet.)
 void flashbackStop(void)
 {
     if (!g_active)
         return;
 
+    bool recording = g_mode == FLASHBACK_MODE_RECORDING;
     flashbackDrainCaptures();   // (before the writer: packing hands it frames)
+    if (recording)
+    {
+        __sync_synchronize();
+        g_recAudioSettled = UINT32_MAX;     // (no part starts after this: all the audio can be written)
+    }
     flashbackAudioPause();
     flashbackDrainWrites();     // the writer must be done with the file and slots
-    IFile_Close(&g_ring);
+    if (recording)
+    {
+        // (The writer looks at g_recAudioSettled after saying it's taking a
+        // step, and it was set before this looks: no step starts now.)
+        __sync_synchronize();
+        while (g_recGrowing)
+            svcSleepThread(1 * 1000 * 1000LL);
+        flashbackRecEnd();
+    }
+    else
+        IFile_Close(&g_ring);
     flashbackFreeMem(g_memSize);
     g_mem = NULL;
     g_active = false;
@@ -524,12 +1108,15 @@ static u32 flashbackPackScreen(FlashbackHuffman *huff, const u16 *frame, const u
 
 // Hands a slot's worth at 'off' in staging to the writer, for ring slot
 // 'slot': the top screen's frame (topLen bytes; 0: none), and after it the
-// bottom screen's (botLen bytes; 0: none).
-static void flashbackStageSlot(u32 off, u32 slot, u32 topLen, u32 botLen, u32 flags, u32 audioFrame)
+// bottom screen's (botLen bytes; 0: none). (With a recording, for its part
+// 'part'.)
+static void flashbackStageSlot(u32 off, u32 slot, u32 topLen, u32 botLen, u32 flags, u32 audioFrame, u32 part)
 {
     u32 len = botLen != 0 ? ((topLen + 3) & ~3u) + botLen : topLen;
     g_repeat[slot] = 0;
     g_missed[slot] = 0;
+    if (g_slotOffset != NULL)
+        g_slotOffset[slot] = UINT32_MAX;    // (not written yet: see flashbackWritePartTail)
     g_slotLen[slot] = topLen;
     g_slotBotLen[slot] = botLen;
     g_slotFlags[slot] = (u8)flags;
@@ -538,6 +1125,7 @@ static void flashbackStageSlot(u32 off, u32 slot, u32 topLen, u32 botLen, u32 fl
     g_stageOff[e] = off;
     g_stageRingIdx[e] = slot;
     g_stageLen[e] = len;
+    g_stagePart[e] = part;
     g_stageHead = off + ((len + FLASHBACK_STAGE_ALIGN - 1) & ~(FLASHBACK_STAGE_ALIGN - 1));
     __sync_synchronize();   // frame, place, ring slot and size must be visible before the frame is handed over
     g_stageProduced++;
@@ -583,6 +1171,10 @@ static void flashbackStageSlot(u32 off, u32 slot, u32 topLen, u32 botLen, u32 fl
 //   one with the first screen's frame). So however little room the first
 //   screen leaves, the second screen has a new picture every
 //   FLASHBACK_KEY_SLOTS slots at least, and a clip never starts without one.
+//
+// With a recording, a frame that starts a part (see "Recordings") is stored
+// with both screens whole, as at the ring's start: so that each part reads as
+// a clip of its own, from its first slot.
 static bool flashbackPackFrame(void)
 {
     __sync_synchronize();   // (the captured frame and its details, as the capture thread left them)
@@ -596,13 +1188,16 @@ static bool flashbackPackFrame(void)
     const u16 *sec = haveSec ? (const u16 *)(g_mem + g_secOffset + secBuf * g_secStride) : NULL;
     const u16 *secBefore = secRefBuf != FLASHBACK_NO_BUFFER ? (const u16 *)(g_mem + g_secOffset + secRefBuf * g_secStride) : NULL;
     u32 last = (g_head + g_ringSlots - 1) % g_ringSlots;
+    bool recording = g_mode == FLASHBACK_MODE_RECORDING;
+    u32 part = recording ? g_capPart[b] : 0;
+    bool partStart = part != g_packPart;
 
     // Whole frames are due with every FLASHBACK_KEY_SLOTS-th slot (and the
-    // ring's first): the first screen's in it, the second screen's with its
-    // next frame. (That one may take this slot for itself: the first screen's
-    // frame is then in the one after, and whole if that's a
-    // FLASHBACK_KEY_SLOTS-th.)
-    bool key = g_count == 0 || g_head % FLASHBACK_KEY_SLOTS == 0 ||
+    // ring's first, and a recording's part's): the first screen's in it, the
+    // second screen's with its next frame. (That one may take this slot for
+    // itself: the first screen's frame is then in the one after, and whole if
+    // that's a FLASHBACK_KEY_SLOTS-th.)
+    bool key = g_count == 0 || partStart || g_head % FLASHBACK_KEY_SLOTS == 0 ||
                (haveSec && g_secKeyDue && (g_head + 1) % g_ringSlots % FLASHBACK_KEY_SLOTS == 0);
     if (key)
         g_secKeyDue = true;
@@ -679,6 +1274,14 @@ static bool flashbackPackFrame(void)
         // apart until that one's size is known.
         bool two = storePri && (g_priBottom ? secTry : secWhole);
         u32 want = two ? 2 * need : need;
+
+        // (A recording's ring slots of parts not finished yet aren't used
+        // again (see flashbackRecFinish). They never are: there are enough
+        // for a part, and as many more as can be staged.)
+        if (recording && g_count != 0 &&
+            (g_head + g_ringSlots - g_recPartSlot[g_recDone % FLASHBACK_REC_PARTS_HELD]) % g_ringSlots + 2 >= g_ringSlots)
+            return false;
+
         off = staged == 0 ? 0 : g_stageHead;        // (nothing waiting: start over at the start)
         if (staged != 0)
         {
@@ -789,7 +1392,10 @@ static bool flashbackPackFrame(void)
     g_winFrames++;
 
     // Grid slots missed just before this frame: copies of the one before it.
+    // (With a recording, of the part before, when this frame starts the next.)
     flashbackFillMissed(g_capMissedBefore[b]);
+    if (partStart)
+        g_recPartSlot[part % FLASHBACK_REC_PARTS_HELD] = g_head;    // (before the writer sees its frames)
 
     // In a slot, the top screen's frame comes first, whichever screen does.
     u32 topLen = g_priBottom ? secLen : priLen, botLen = g_priBottom ? priLen : secLen;
@@ -798,7 +1404,7 @@ static bool flashbackPackFrame(void)
         g_repeat[last]++;   // nothing new to store: the newest slot, once more
     else if (ownLen == 0)
     {
-        flashbackStageSlot(off, g_head, topLen, botLen, flags, g_capAudioFrame[b]);
+        flashbackStageSlot(off, g_head, topLen, botLen, flags, g_capAudioFrame[b], part);
         g_head = (g_head + 1) % g_ringSlots;
         g_count = g_count + 1 < g_ringSlots ? g_count + 1 : g_ringSlots;
     }
@@ -812,13 +1418,13 @@ static bool flashbackPackFrame(void)
         u32 next = (g_head + 1) % g_ringSlots;
         if (g_priBottom)
         {
-            flashbackStageSlot(off, g_head, ownLen, 0, secHow | FLASHBACK_FRAME_UNSHOWN, g_capAudioFrame[b]);
-            flashbackStageSlot(off + need, next, 0, priLen, priHow << 2, g_capAudioFrame[b]);
+            flashbackStageSlot(off, g_head, ownLen, 0, secHow | FLASHBACK_FRAME_UNSHOWN, g_capAudioFrame[b], part);
+            flashbackStageSlot(off + need, next, 0, priLen, priHow << 2, g_capAudioFrame[b], part);
         }
         else
         {
-            flashbackStageSlot(off, next, priLen, 0, priHow, g_capAudioFrame[b]);
-            flashbackStageSlot(off + need, g_head, 0, ownLen, secHow << 2 | FLASHBACK_FRAME_UNSHOWN, g_capAudioFrame[b]);
+            flashbackStageSlot(off, next, priLen, 0, priHow, g_capAudioFrame[b], part);
+            flashbackStageSlot(off + need, g_head, 0, ownLen, secHow << 2 | FLASHBACK_FRAME_UNSHOWN, g_capAudioFrame[b], part);
         }
         g_head = (g_head + 2) % g_ringSlots;
         g_count = g_count + 2 < g_ringSlots ? g_count + 2 : g_ringSlots;
@@ -840,6 +1446,7 @@ static bool flashbackPackFrame(void)
             g_secKeyDue = false;
     }
     g_cmpDone = false;
+    g_packPart = part;
     __sync_synchronize();   // (the buffer kept, before the capture thread sees this frame's as free: flashbackCaptureFrame)
     g_capConsumed++;        // the capture buffer before this one is free again
 
@@ -856,7 +1463,12 @@ static bool flashbackPackFrame(void)
 // Captures a frame into the next free capture buffer and queues it for the
 // packer (capture thread). Returns false if no frame was captured this grid
 // slot (the capture failed, or every buffer still waits to be packed).
-bool flashbackCaptureFrame(void)
+//
+// With a recording, once its part has lasted its length (FLASHBACK_PART_SECONDS
+// of grid slots), the next part starts with this frame (see "Recordings"): with
+// both screens captured for it (g_recSecondDue), or failing that for a second,
+// without. (If the part before that hasn't been finished yet, the next waits.)
+static bool flashbackCaptureNext(void)
 {
     // (Without the packer thread, whatever the card has room for now.)
     if (!g_packRunning)
@@ -891,6 +1503,16 @@ bool flashbackCaptureFrame(void)
     u16 *second = secBuf != FLASHBACK_NO_BUFFER ? (u16 *)(g_mem + g_secOffset + secBuf * g_secStride) : NULL;
     bool secondOk = false;
 
+    u32 part = 0;
+    bool partDue = false;
+    if (g_mode == FLASHBACK_MODE_RECORDING)
+    {
+        part = g_recParts - 1;
+        partDue = flashbackInputSlots() - g_recPartGrid[part % FLASHBACK_REC_PARTS_HELD] >= g_frames &&
+                  g_recParts - g_recDone < 2;
+    }
+    g_recSecondDue = partDue && second != NULL;
+
     // Where the audio is as the frame is captured (after waiting out a buffer
     // swap that would land mid-read, if one's due: see flashbackCaptureWait).
     flashbackCaptureWait();
@@ -899,6 +1521,16 @@ bool flashbackCaptureFrame(void)
     u64 t0 = svcGetSystemTick();
     if (!flashbackCapture(frame, second, &secondOk))
         return false;
+    if (partDue && (second == NULL || secondOk || ++g_recPartTries >= g_fps))
+    {
+        part++;
+        g_recPartAudio[part % FLASHBACK_REC_PARTS_HELD] = audioFrame;
+        g_recPartGrid[part % FLASHBACK_REC_PARTS_HELD] = flashbackInputSlots();
+        g_recPartTries = 0;
+        __sync_synchronize();   // (where it starts, before it's said to have)
+        g_recParts = part + 1;
+    }
+    g_capPart[b] = part;
     g_capSecBuf[b] = secondOk ? (u8)secBuf : FLASHBACK_NO_BUFFER;
     g_capTicks[b] = svcGetSystemTick() - t0 - g_capWaited;      // (the time it took the processor)
     g_capTicksTotal += (u32)g_capTicks[b];
@@ -914,6 +1546,19 @@ bool flashbackCaptureFrame(void)
         while (g_capProduced != g_capConsumed && flashbackPackFrame())
             ;
     return true;
+}
+
+bool flashbackCaptureFrame(void)
+{
+    bool captured = flashbackCaptureNext();
+    // (A recording: the audio up to now can be written, the parts it goes in
+    // known. Any part to come starts with a frame captured later.)
+    if (g_mode == FLASHBACK_MODE_RECORDING)
+    {
+        __sync_synchronize();
+        g_recAudioSettled = g_audioProduced;
+    }
+    return captured;
 }
 
 // The packer thread: packs captured frames as they come.
@@ -938,4 +1583,5 @@ static void flashbackFillMissed(u32 missed)
     u32 repeat = g_repeat[last] + missed, was = g_missed[last] + missed;
     g_repeat[last] = repeat > 0xFFFF ? 0xFFFF : (u16)repeat;
     g_missed[last] = was > 0xFFFF ? 0xFFFF : (u16)was;
+    g_recMissed += missed;
 }

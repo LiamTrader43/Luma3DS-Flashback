@@ -66,12 +66,15 @@ volatile u32  g_wantScreens = FLASHBACK_SCREENS_TOP;   // FlashbackScreens chose
 volatile u32  g_wantPriority = FLASHBACK_PRIORITY_TOP; // FlashbackPriority chosen in the menu
 volatile u32  g_wantFpsIdx = 2;                        // index into g_fpsChoices chosen in the menu (30 fps)
 volatile u32  g_wantSeconds = FLASHBACK_DEFAULT_SECONDS; // clip length chosen in the menu
+volatile u32  g_wantMode = FLASHBACK_MODE_FLASHBACK;   // FlashbackMode chosen in the menu
 volatile u32  g_saveCombo = FLASHBACK_DEFAULT_SAVE_COMBO;
 volatile bool g_saveRequested;
 volatile bool g_saveFromHotkey;         // show bottom-screen feedback
 volatile bool g_saving;
 volatile s32  g_lastSaveResult;         // frames written, or < 0 on error (0 = never saved)
-char g_lastClip[96];
+volatile u32  g_lastSaveParts;          // ...with a recording, in how many files...
+volatile u32  g_lastSaveSeconds;        // ...and how long it was
+char g_lastClip[96];                    // the clip saved (a recording: its first file's name, without the folder)
 
 // Recording format currently in effect. Written only by the flashback thread
 // (when nothing is recording); read by the menu for display.
@@ -80,7 +83,8 @@ volatile u32 g_screens = FLASHBACK_SCREENS_TOP;
 volatile u32 g_priority = FLASHBACK_PRIORITY_TOP;
 volatile u32 g_fpsIdx = 2;
 volatile u32 g_seconds = FLASHBACK_DEFAULT_SECONDS;
-u32 g_w, g_h, g_fps, g_frames;          // derived from g_res / g_fpsIdx / g_seconds
+volatile u32 g_mode = FLASHBACK_MODE_FLASHBACK;
+u32 g_w, g_h, g_fps, g_frames;          // derived from g_res / g_fpsIdx / g_seconds (a recording: FLASHBACK_PART_SECONDS)
 u32 g_slotBytes, g_frameOffset, g_memSize;
 u32 g_slotStride;                       // ring slot size: g_slotBytes rounded up (flashbackSlotStride)
 u32 g_botW, g_botH, g_botBytes;         // the bottom screen's frames, from g_res / g_screens (0: not recorded)
@@ -93,6 +97,8 @@ u32 g_packedOffset;                     // where a frame is compressed before it
 static u32 g_huffOffset;                // where the codes are built from (g_huff), in g_mem
 FlashbackHuffman *g_huff;
 static u32 g_slotInfoOffset;            // where what's known about the ring's slots is, in g_mem
+u32 g_inputFrames;                      // the inputs' records kept (flashback_input.c)
+u32 g_recTailOffset;                    // a recording's: where its parts' inputs and index go out through, in g_mem
 
 // Performance stats shown in the menu, updated about once a second while recording.
 volatile u32 g_statFpsX10;              // frames actually recorded per second, x10
@@ -131,7 +137,11 @@ u32 flashbackAudioFramesFor(u32 seconds)
 // known about each ring slot (flashbackUseMem). While saving, the clip's inputs
 // and index are built at the start, over the staging, the capture buffers and
 // the compressed frame (see flashbackSaveClipFile). A long clip's can need more
-// room than those have: then the codes' tables start after that room.
+// room than those have: then the codes' tables start after that room. A
+// recording never stops for that: its parts' inputs and index go out through
+// room of their own (g_recTailOffset, before what's known about the ring's
+// slots), and the inputs' ring and the ring's slots have room for the next part
+// to go on while one is finished (see "Recordings" in flashback_record.c).
 //
 // Which screen comes first is settled here too (g_priority, with both
 // recorded), and so the sizes of the first screen's frames and the second's.
@@ -152,7 +162,8 @@ void flashbackLayout(void)
     g_secStride = g_secBytes != 0 ? (g_secBytes + g_secH * 2 + 0xFFF) & ~0xFFF : 0;
     g_packedOffset = g_secOffset + g_capBufs * g_secStride;
     g_memSize = g_packedOffset + (isN3DS ? (g_slotBytes + 0xFFF) & ~0xFFF : 0);
-    u32 tailBytes = (flashbackClipTailMax(g_frames) + 0xFFF) & ~0xFFF;
+    bool recording = g_mode == FLASHBACK_MODE_RECORDING;
+    u32 tailBytes = recording ? 0 : (flashbackClipTailMax(g_frames) + 0xFFF) & ~0xFFF;
     if (g_memSize < tailBytes)
         g_memSize = tailBytes;
     g_huffOffset = g_memSize;
@@ -162,22 +173,27 @@ void flashbackLayout(void)
     if (g_audio)
         g_memSize += (g_audioStageFrames * FLASHBACK_AUDIO_FRAME_BYTES + 0xFFF) & ~0xFFF;
     g_inputOffset = g_memSize;
-    g_memSize += (g_frames * sizeof(FlashbackInput) + 0xFFF) & ~0xFFF;
+    g_inputFrames = g_frames + (recording ? FLASHBACK_REC_INPUT_EXTRA_SECONDS * g_fps : 0);
+    g_memSize += (g_inputFrames * sizeof(FlashbackInput) + 0xFFF) & ~0xFFF;
+    g_recTailOffset = g_memSize;
+    if (recording)
+        g_memSize += FLASHBACK_REC_TAIL_BUF;
     g_slotInfoOffset = g_memSize;
-    g_memSize += (g_ringSlots * (3 * sizeof(u32) + 2 * sizeof(u16) + sizeof(u8)) + 0xFFF) & ~0xFFF;
+    g_memSize += (g_ringSlots * ((recording ? 4 : 3) * sizeof(u32) + 2 * sizeof(u16) + sizeof(u8)) + 0xFFF) & ~0xFFF;
 }
 
 // Starts using 'mem' (g_memSize bytes, laid out by flashbackLayout) as the
 // recorder's memory: what's known about the ring's slots (g_slotLen and the
-// rest, g_ringSlots of each) is at its end. The Huffman codes (a New 3DS's)
-// start from no counts (see flashbackHuffman).
+// rest, g_ringSlots of each; g_slotOffset only with a recording) is at its end.
+// The Huffman codes (a New 3DS's) start from no counts (see flashbackHuffman).
 void flashbackUseMem(u8 *mem)
 {
     g_mem = mem;
     g_slotLen = (u32 *)(mem + g_slotInfoOffset);
     g_slotBotLen = g_slotLen + g_ringSlots;
     g_slotAudioFrame = g_slotBotLen + g_ringSlots;
-    g_repeat = (u16 *)(g_slotAudioFrame + g_ringSlots);
+    g_slotOffset = g_mode == FLASHBACK_MODE_RECORDING ? g_slotAudioFrame + g_ringSlots : NULL;
+    g_repeat = (u16 *)(g_slotAudioFrame + (g_slotOffset != NULL ? 2 : 1) * g_ringSlots);
     g_missed = g_repeat + g_ringSlots;
     g_slotFlags = (u8 *)(g_missed + g_ringSlots);
     g_huff = isN3DS ? (FlashbackHuffman *)(mem + g_huffOffset) : NULL;
@@ -219,13 +235,20 @@ u32 flashbackRingSlots(u32 frames, bool bottom)
     return frames + (bottom ? FLASHBACK_LEAD_MAX + frames / (FLASHBACK_KEY_SLOTS - 1) + 4 : FLASHBACK_KEY_SLOTS);
 }
 
-static void flashbackApplyFormat(u32 res, u32 screens, u32 priority, u32 fpsIdx, u32 seconds, bool audio)
+static void flashbackApplyFormat(u32 res, u32 screens, u32 priority, u32 fpsIdx, u32 seconds, bool audio, u32 mode)
 {
     g_res = res;
     g_screens = screens;
     g_priority = screens == FLASHBACK_SCREENS_BOTH ? priority : FLASHBACK_PRIORITY_TOP;
     g_fpsIdx = fpsIdx;
     g_seconds = seconds;
+    g_mode = mode;
+
+    // (A recording's parts are as long as the longest clip, and what's in
+    // memory is laid out for one of those.)
+    bool recording = mode == FLASHBACK_MODE_RECORDING;
+    if (recording)
+        seconds = FLASHBACK_PART_SECONDS;
 
     g_w = res == FLASHBACK_RES_FULL ? 400 : 200;
     g_h = res == FLASHBACK_RES_FULL ? 240 : 120;
@@ -238,16 +261,21 @@ static void flashbackApplyFormat(u32 res, u32 screens, u32 priority, u32 fpsIdx,
     // The bottom screen, at the same scale. The two screens' frames share a
     // slot (see flashbackPackFrame), a slot being the top screen's frame as it
     // is, the bigger of the two: so the ring is hardly bigger with both.
+    // (A recording's ring of what's known about the slots has room for a part
+    // and the next part's slots, as many as can be staged, while it's being
+    // finished: see "Recordings" in flashback_record.c.)
     bool bottom = screens == FLASHBACK_SCREENS_BOTH;
-    g_ringSlots = flashbackRingSlots(g_frames, bottom);
+    g_ringSlots = flashbackRingSlots(g_frames, bottom) + (recording ? FLASHBACK_STAGE_ENTRIES + 4 : 0);
     g_botW = !bottom ? 0 : res == FLASHBACK_RES_FULL ? 320 : 160;
     g_botH = !bottom ? 0 : g_h;
     g_botBytes = g_botW * g_botH * 2;
 
     // Audio: a ring at the start of the ring file (a whole number of chunks of
-    // whole SD sectors), the video slots after it, and staging memory.
+    // whole SD sectors), the video slots after it, and staging memory. (A
+    // part's audio ring at the start of its file holds the part's audio: a
+    // second or so more than its length, for the second it can go on.)
     g_audio = audio;
-    g_audioCapFrames = audio ? flashbackAudioFramesFor(seconds) : 0;
+    g_audioCapFrames = audio ? flashbackAudioFramesFor(recording ? seconds + 2 : seconds) : 0;
     g_audioBytes = g_audioCapFrames * FLASHBACK_AUDIO_FRAME_BYTES;
     g_videoOffset = flashbackVideoOffset(g_audioBytes);
 
@@ -397,12 +425,56 @@ static void flashbackClearTint(void)
     Draw_Unlock();
 }
 
+// The save hotkey, with a recording: starts one, or stops the one under way
+// and finishes its files (flashbackStop). The bottom screen is tinted white
+// while it's starting (the first file's room is claimed: see
+// flashbackRecStart) or finishing, then green or red for a moment.
+static void flashbackToggleRecording(bool feedback, bool sdMode)
+{
+    bool ok;
+    if (g_enabled && g_active)
+    {
+        if (feedback)
+            flashbackSetTint(FLASHBACK_TINT_SAVING);
+        u64 t0 = svcGetSystemTick();
+        g_enabled = false;
+        flashbackStop();
+        g_lastSaveMs = (u32)((svcGetSystemTick() - t0) * 1000 / SYSCLOCK_ARM11);
+        ok = g_lastSaveResult >= 0;
+    }
+    else
+    {
+        if (feedback)
+            flashbackSetTint(FLASHBACK_TINT_SAVING);
+        g_enabled = true;
+        g_recordError = NULL;
+        ok = sdMode && R_SUCCEEDED(flashbackStart());
+        if (!ok)
+        {
+            g_enabled = false;
+            g_recordError = "Couldn't start: not enough memory or SD space.";
+        }
+    }
+
+    if (feedback)
+    {
+        // (Not over a menu opened meanwhile: see flashbackThreadMain.)
+        if (!menuIsOpen())
+        {
+            flashbackSetTint(ok ? FLASHBACK_TINT_OK : FLASHBACK_TINT_FAILED);
+            svcSleepThread(300 * 1000 * 1000LL);
+        }
+        flashbackClearTint();
+    }
+}
+
 static void flashbackThreadMain(void)
 {
     bool sdMode = flashbackIsSdMode();
     if (sdMode)
         flashbackLoadSettings();
-    flashbackApplyFormat(g_wantRes, g_wantScreens, flashbackPriorityWanted(), g_wantFpsIdx, g_wantSeconds, flashbackAudioWanted());
+    flashbackApplyFormat(g_wantRes, g_wantScreens, flashbackPriorityWanted(), g_wantFpsIdx, g_wantSeconds, flashbackAudioWanted(),
+                         g_wantMode);
 
     u64 period = SYSCLOCK_ARM11 / g_fps;
     u64 nextTick = svcGetSystemTick();
@@ -410,7 +482,17 @@ static void flashbackThreadMain(void)
 
     while (!preTerminationRequested)
     {
-        if (g_saveRequested)
+        if (g_saveRequested && g_mode == FLASHBACK_MODE_RECORDING)
+        {
+            g_saving = true;
+            flashbackToggleRecording(g_saveFromHotkey, sdMode);
+            g_saveFromHotkey = false;
+            g_saving = false;
+            g_saveRequested = false;
+            nextTick = svcGetSystemTick();
+            wasRecording = false;
+        }
+        else if (g_saveRequested)
         {
             bool feedback = g_saveFromHotkey;
 
@@ -421,6 +503,7 @@ static void flashbackThreadMain(void)
             u64 t0 = svcGetSystemTick();
             s32 res = flashbackSave();
             g_lastSaveMs = (u32)((svcGetSystemTick() - t0) * 1000 / SYSCLOCK_ARM11);
+            g_lastSaveParts = 0;
             g_lastSaveResult = res;
 
             if (feedback)
@@ -443,12 +526,15 @@ static void flashbackThreadMain(void)
         }
 
         // Settings changed in the menu: the ring layout depends on them, so
-        // drop the buffer and restart with the new format.
+        // drop the buffer and restart with the new format. (A recording under
+        // way is ended, its files finished, and a new one started.)
         if (g_wantRes != g_res || g_wantScreens != g_screens || flashbackPriorityWanted() != g_priority ||
-            g_wantFpsIdx != g_fpsIdx || g_wantSeconds != g_seconds || flashbackAudioWanted() != g_audio)
+            g_wantFpsIdx != g_fpsIdx || g_wantSeconds != g_seconds || flashbackAudioWanted() != g_audio ||
+            g_wantMode != g_mode)
         {
             flashbackStop();
-            flashbackApplyFormat(g_wantRes, g_wantScreens, flashbackPriorityWanted(), g_wantFpsIdx, g_wantSeconds, flashbackAudioWanted());
+            flashbackApplyFormat(g_wantRes, g_wantScreens, flashbackPriorityWanted(), g_wantFpsIdx, g_wantSeconds, flashbackAudioWanted(),
+                                 g_wantMode);
             period = SYSCLOCK_ARM11 / g_fps;
             nextTick = svcGetSystemTick();
             wasRecording = false;
@@ -494,12 +580,16 @@ static void flashbackThreadMain(void)
 
         // A ring write failed (card removed or broken): frames already marked
         // as recorded may be missing from the file, so drop the buffer rather
-        // than risk saving stale frames, and stop.
+        // than risk saving stale frames, and stop. (A recording's files are
+        // finished with what was written, if they can be. Its writes fail
+        // when the SD card is full, too.)
         if (g_writeFailed && g_active)
         {
+            bool full = g_mode == FLASHBACK_MODE_RECORDING && g_recFull;
             flashbackStop();
             g_enabled = false;
-            g_recordError = "SD card write failed: recording stopped.";
+            g_recordError = !full ? "SD card write failed: recording stopped." :
+                            g_lastSaveResult > 0 ? "SD card full: recording stopped and saved." : "SD card full: recording stopped.";
             wasRecording = false;
         }
 
@@ -598,7 +688,8 @@ void Flashback_HandleKeys(u32 heldKeys)
     u32 combo = g_saveCombo;
     bool isHeld = (heldKeys & combo) == combo;
 
-    if (isHeld && !wasHeld && g_enabled && !g_saveRequested)
+    // (With a recording, it starts and stops recording: see flashbackToggleRecording.)
+    if (isHeld && !wasHeld && (g_enabled || g_mode == FLASHBACK_MODE_RECORDING) && g_threadRunning && !g_saveRequested)
     {
         g_saveFromHotkey = true;
         g_saveRequested = true;

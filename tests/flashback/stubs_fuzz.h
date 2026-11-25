@@ -31,27 +31,21 @@ typedef struct { int dummy; } LightEvent;
 static void LightEvent_Signal(LightEvent *e) { (void)e; }
 static int LightEvent_WaitTimeout(LightEvent *e, s64 ns) { (void)e; (void)ns; return 0; }
 
-typedef struct { u8 *data; u64 pos; u64 size; } IFile;
-typedef u64 FS_Archive;                       /* (in the prototypes of code the tests leave out) */
+#include "stubs_fs.h"                         /* (the ring, a recording's files) */
 static void writeHook(IFile *f);              /* the test's producers, run mid-write */
 static int g_failPct;                         /* chance a write fails */
 static long g_writes, g_unaligned;
 static Result IFile_Write(IFile *f, u64 *total, const void *buf, u32 len, u32 flags)
 {
     (void)flags;
-    if (f->pos + len > f->size) { printf("WRITE PAST END %llu + %u > %llu\n", (unsigned long long)f->pos, len, (unsigned long long)f->size); exit(3); }
+    if (fakeWriteTarget(f, len) == NULL) return -1;     /* (the card is full) */
     if (f->pos % 512 || len % 512) g_unaligned++;
     u64 pos = f->pos;
     writeHook(f);                       /* the producers carry on while the card is busy... */
     if (rand() % 100 < g_failPct) return -1;
-    memcpy(f->data + pos, buf, len);    /* ...and the card only takes the data at the end (worst case) */
+    memcpy(fakeWriteTarget(f, len) + pos, buf, len);    /* ...and the card only takes the data at the end (worst case) */
     f->pos = pos + len; *total = len; g_writes++;
     return 0;
-}
-static Result IFile_Read(IFile *f, u64 *total, void *buf, u32 len)
-{
-    if (f->pos + len > f->size) { printf("READ PAST END\n"); exit(3); }
-    memcpy(buf, f->data + f->pos, len); f->pos += len; *total = len; return 0;
 }
 
 static u8 g_fakeDsp[0x28000];

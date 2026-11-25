@@ -144,9 +144,87 @@ the one before, still about one frame per write), they took 24.3 ms on average,
 and got faster (25.5 ms down to 22.4). So on that card, the gaps that fixed
 slots leave between frames cost ~13%, and more the longer it writes (likely the
 card's own housekeeping). The ring keeps fixed slots anyway: an earlier
-back-to-back test dropped about 4 times as many frames on a SanDisk Ultra, and
-the change would need testing on many cards. Saved clips give each frame's
-place in the file, so it wouldn't need a new clip format.
+back-to-back test dropped about 4 times as many frames on a SanDisk Ultra (that
+one wrote up to 8 frames at a time), and changing the ring would need testing
+on many cards. A recording writes its frames back to back, one per write (see
+"Recordings"): on two cards, a SanDisk Ultra among them, that was faster than
+slots, and dropped fewer frames.
+
+## Recordings
+
+*Code: "Recordings" in `flashback_record.c`, `flashbackWritePartTail` in
+`flashback_clip.c`.*
+
+A recording (the clip length "until stopped") keeps everything from when it's
+started until it's stopped, so it has no ring to go round: its frames go one
+after another into files ("parts"), each as big as its frames. The SD test
+app's recording test (`tests/flashback/sdtest`, Y) wrote the same frames five
+ways, 8 minutes each, like an Old 3DS recording Ocarina of Time 3D: ~100 KB
+frames at 30 fps with sound, and only an Old 3DS's 3 MB for frames to wait in.
+Milliseconds per frame written, and frames dropped of 14,400:
+
+| Way | Samsung EVO Plus 128 GB | SanDisk Ultra |
+| --- | --- | --- |
+| Slots, as the ring (a 3.6 GB file made first) | 22.9 ms, 0 | 30.1 ms, 5007 |
+| Back to back, in that file | 22.2 ms, 0 | 26.4 ms, 3797 |
+| Back to back from 64 KB boundaries | 21.3 ms, 0 | 26.0 ms, 3096 |
+| Back to back, the file growing with each write | 33.9 ms, 802 | 30.7 ms, 1624 |
+| Back to back, the file growing 64 MB at a time | 21.1 ms, 0 | 21.9 ms, 1418 |
+
+The SanDisk Ultra was the slowest card any tester had; with ~25 MB to wait in,
+a New 3DS rides it out, but an Old 3DS can't. On both cards, a file grown 64 MB
+at a time was the fastest, and on the SanDisk it dropped less than a third of
+what slots did. Growing it took 43-54 ms on average, and at most 69-101 ms
+(every ~20 s at these sizes). 64 KB boundaries weren't needed. Growing with
+every write was slow on the EVO Plus, every minute. So:
+
+- **Back to back.** Each frame is written from the next 512-byte boundary after
+  the one before, one frame per write. A part's index says where each one is,
+  as every clip's does, so it's an ordinary clip: Flashback Studio reads it
+  like any other. It takes the room its frames take, about half a ring's.
+- **Room made before it's needed.** Growing a file 64 MB at a time as frames
+  needed it held the card up for seconds at times on an Old 3DS in a game (the
+  Samsung EVO Plus, both screens, up to ~3.5 MB a second): 4 of 9 growths took
+  about 5 s each, and the sound's staging filled up during them too. That's
+  ~450 of the recording's 825 dropped frames in 5 minutes. With the top
+  screen alone, none of 5 did. In the SD test, with no game running, no
+  growth took over 0.1 s, and 3DS Recorder's author measured 1-1.5 s for each
+  32 MB. An Old 3DS's ~3 MB of staging waits out about a second. So:
+  - the first part's file is made as big as a part can get before anything's
+    recorded, as the ring is (`flashbackRecFullSize`: its audio ring, a
+    frame's most for every ring slot a part can have, and its inputs and
+    index; ~3.85 GB at full resolution with both screens). A recording of up
+    to 10 minutes never grows a file;
+  - the next part's file is made while a part is written. It and the part
+    being written grow 8 MB at a time (`FLASHBACK_REC_STEP`), up to 64 MB past
+    the frames (`FLASHBACK_REC_AHEAD`), and only while no frames wait to be
+    written (`flashbackRecGrowAhead`, on the writer thread). So the frames
+    that come during a step wait in an empty staging;
+  - only if that falls behind does a frame wait for a step
+    (`flashbackRecRoom`). Room for the part's inputs and index is always kept
+    at the end, so a full card still leaves the part finished. Near the end of
+    the card's room, a file grows by just what the next frame needs, and the
+    next part's file made ahead is given up for it.
+- **Parts of 10 minutes** (`FLASHBACK_PART_SECONDS`): each sized like the
+  longest ring, so it stays under the 4 GB a file can be on the card, and what's
+  in memory for a part is what a 10-minute clip needs.
+- **No pause between parts.** The next part starts with a frame the capture
+  thread picks once a part has lasted its length, with both screens captured
+  for it; both are stored whole. The writer finishes the part before (its
+  inputs and index, ~0.7 MB for 10 minutes, written out 64 KB at a time) while
+  the frames after it wait in staging: in the SD test, making the next file and
+  writing ~1 MB of index took ~300 ms, with no frame dropped. What's known about
+  the ring's slots and the inputs' records are kept for a part and what can
+  wait after it meanwhile.
+- **Each part has its own audio** at its start, from its first frame to the
+  next part's: an audio chunk around the boundary goes in both. Audio is written
+  ahead of the frames, so a chunk is only written once it's known that no part
+  starts before its end (`g_recAudioSettled`, after each grid slot). Every
+  part's audio ring is as big, so a sample is at the same place in each:
+  Flashback Studio, joining a recording's parts, plays a part's audio up to the
+  sample the next part's first frame starts at, and the sound goes on without
+  a gap. (A capture's timing varies by a few ms, so counting the frames instead
+  would skip or repeat a few ms of it there.)
 
 ## Staging
 

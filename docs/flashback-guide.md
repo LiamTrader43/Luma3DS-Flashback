@@ -19,21 +19,37 @@ You can also save from the Flashback screen with <kbd>X</kbd>. Recording pauses 
 
 **Close the Rosalina menu within about 7 seconds.** Some games, Mario Kart 7 among them, lose their sound for several seconds after the menu has been open for 8 seconds or more, and can freeze for a few seconds too, before both come back on their own. That's a limitation of Luma3DS itself, and happens without Flashback too (see [Limitations](#limitations)). Saving with the hotkey doesn't open the menu at all.
 
+## Recording until stopped
+
+Flashback can also record the way a screen recorder does: everything, from when you start recording until you stop it, however long that is.
+
+1. On the Flashback screen, press <kbd>L</kbd> or <kbd>R</kbd> (the clip length), then <kbd>Y</kbd>: **Length** says **until stopped**. (To go back to keeping the last few seconds or minutes, set a length and press <kbd>A</kbd>.)
+2. In your game, press the hotkey (<kbd>L+R+Down</kbd>) to start recording. The bottom screen is tinted **white** while the room for the first file is claimed on the SD card (a moment), then briefly turns **green**. You can also start it with <kbd>A</kbd> on the Flashback screen.
+3. Press the hotkey again to stop. The bottom screen is tinted **white** while the recording's last file is finished (a moment), then briefly turns **green** (or **red** if something went wrong).
+
+A recording is saved in `/luma/flashback/` as `rec_<date>_part01.flb`, `rec_<date>_part02.flb` and so on, named after when it started: a new file every 10 minutes, so no file gets near the 4 GB a file on an SD card can be. Recording goes straight on from one file to the next, without a pause or a missing frame. Each file is a clip of its own, which Flashback Studio plays like any other; Flashback Studio for Windows exports a recording's files as one MP4.
+
+While recording, the Flashback screen shows **Recorded**: how long the recording is so far, which file it's on, and how many frames were dropped. Recording pauses while a Rosalina menu is open, as it always does. Changing a setting on the Flashback screen ends the recording (its files are kept) and starts a new one. If the SD card fills up, recording stops, and the files are kept up to there.
+
+A recording takes the room its frames take: frames are written one after another, so it takes about half what a Flashback buffer of the same length does (see [SD card usage](#sd-card-usage)). Each file also has room at its start for its sound: 79 MB for 10 minutes, as much in the last file however short it is. A recording doesn't use the Flashback buffer (`ring.bin`), so that file is deleted when a recording starts, freeing its room.
+
+Making a file bigger holds the SD card up, sometimes for seconds, longer than an Old 3DS can wait without dropping frames. So the first file claims all the room 10 minutes can need when recording starts (as the Flashback buffer does: up to 3.85 GB at full resolution with both screens), and is cut down to what its frames took when it's finished. The files after it are made while you record, and grow a little at a time, ahead of their frames, whenever the card has nothing else to do. If the card doesn't have room for all of the first file, it starts smaller and grows the same way.
+
 ## Flashback screen controls
 
 | Button | Action |
 |---|---|
-| <kbd>A</kbd> | Turn recording on/off |
-| <kbd>X</kbd> | Save a clip now |
+| <kbd>A</kbd> | Turn recording on/off (with the length **until stopped**: start or stop a recording) |
+| <kbd>X</kbd> | Save a clip now (not with the length **until stopped**) |
 | <kbd>Y</kbd> | Resolution: half (200x120) or full (400x240) |
 | <kbd>Up</kbd>/<kbd>Down</kbd> | Screens: the top screen only, or both |
 | <kbd>Left</kbd>/<kbd>Right</kbd> | Frame rate: 10, 20 or 30 fps |
-| <kbd>L</kbd>/<kbd>R</kbd> | Clip length, from 1 second to 10 minutes: opens a screen where you set the number of seconds a digit at a time (<kbd>Left</kbd>/<kbd>Right</kbd> pick a digit, <kbd>Up</kbd>/<kbd>Down</kbd> change it, <kbd>A</kbd> sets the length, <kbd>B</kbd> goes back without changing it) |
+| <kbd>L</kbd>/<kbd>R</kbd> | Clip length, from 1 second to 10 minutes: opens a screen where you set the number of seconds a digit at a time (<kbd>Left</kbd>/<kbd>Right</kbd> pick a digit, <kbd>Up</kbd>/<kbd>Down</kbd> change it, <kbd>A</kbd> sets the length, <kbd>B</kbd> goes back without changing it), or <kbd>Y</kbd> for **until stopped** (see [Recording until stopped](#recording-until-stopped)) |
 | <kbd>Start</kbd> | Priority, with both screens recorded: which screen comes first, the top one or the bottom one |
 | <kbd>Select</kbd> | Change the save hotkey |
 | <kbd>B</kbd> | Back |
 
-Turning recording off, or changing the resolution, screens, priority, frame rate or length, clears the buffer. Opening a menu only pauses recording, so the buffer is kept.
+Turning recording off, or changing the resolution, screens, priority, frame rate or length, clears the buffer (or ends a recording, keeping its files). Opening a menu only pauses recording, so the buffer is kept.
 
 **Priority.** With both screens recorded, one of them comes first: the top screen, unless you choose the bottom one. The screen that comes first is recorded just as it is when it's recorded alone. The other one gets the time and the room that are left over: it's captured less often on an Old 3DS/2DS, and when there isn't room for one of its frames, or the console or the SD card is falling behind, that frame is skipped (a clip shows the one before a little longer; however little room or time there is, it still gets a new picture about once a second). So if they can't keep up with both, it's the other screen that goes without. A New 3DS/2DS, which has more memory for frames to wait in, rides out a slow SD card for a few seconds before that. Pick the screen the game is played on.
 
@@ -77,7 +93,7 @@ A saved clip is the buffer file itself, so it's the same size (smaller if you sa
 
 ## Limitations
 
-* **Recording is always off after a reboot**: turn it on from the Flashback screen each time. Your other settings (resolution, screens, priority, frame rate, length and hotkey) are remembered in `/luma/flashback/settings.bin` when you leave the Flashback screen. Delete that file to go back to the defaults: full resolution, the top screen only, 30 fps, 30 seconds, hotkey <kbd>L+R+Down</kbd>.
+* **Recording is always off after a reboot**: turn it on from the Flashback screen each time (or with the length **until stopped**, start a recording with the hotkey). Your other settings (resolution, screens, priority, frame rate, length and hotkey) are remembered in `/luma/flashback/settings.bin` when you leave the Flashback screen. Delete that file to go back to the defaults: full resolution, the top screen only, 30 fps, 30 seconds, hotkey <kbd>L+R+Down</kbd>.
 * **Long visits to the Rosalina menu can stop a game's sound**: Luma3DS pauses the game while the menu is open, and some games don't come back cleanly from a pause of 8 seconds or more. Their sound stops for several seconds after the menu closes, and they can freeze for a few seconds too. This is Luma3DS's own limitation ([Luma3DS issue #1483](https://github.com/LumaTeam/Luma3DS/issues/1483)), not Flashback's. The way around it is to close the menu within about 7 seconds. Saving with the hotkey avoids the menu.
 * **The bottom screen is recorded only if you turn it on** (Screens: both), and then one screen comes second (the bottom one, unless you give it priority): it has half the other screen's frame rate on an Old 3DS/2DS, and when the first screen's frames leave it too little room (a picture that changes altogether from frame to frame and compresses badly), or the console or the SD card can't keep up with both, some or most of its frames aren't stored, so in the clip it then changes less often, at least about once a second. Capturing it also takes the processor more time, which an Old 3DS/2DS may not have in a demanding game. Only the left eye is recorded when 3D is on.
 * **Audio is the game's, at full volume**: it's recorded before the volume slider, so clips have the same level however loud the 3DS is set. Sounds played through the 3DS's other sound hardware (CSND, used by a few games, some system sounds and older homebrew) aren't recorded.

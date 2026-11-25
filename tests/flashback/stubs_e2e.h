@@ -64,25 +64,20 @@ static int LightEvent_WaitTimeout(LightEvent *e, s64 ns)
     return was;
 }
 
-/* IFile on a memory buffer */
-typedef struct { u8 *data; u64 pos; u64 size; } IFile;
-typedef u64 FS_Archive;     /* (in the prototypes of code the tests leave out) */
+/* IFile on a memory buffer (the ring), or the fake SD card's files (a recording's) */
+#include "stubs_fs.h"
 static volatile long g_ifileWrites, g_ifileUnaligned;
 static volatile int g_sdStallMs;
 static Result IFile_Write(IFile *f, u64 *total, const void *buf, u32 len, u32 flags)
 {
     (void)flags;
-    if (f->pos + len > f->size) { printf("WRITE PAST END %llu+%u > %llu\n", (unsigned long long)f->pos, len, (unsigned long long)f->size); exit(3); }
+    u8 *data = fakeWriteTarget(f, len);
+    if (data == NULL) return -1;
     if (f->pos % 512 || len % 512) g_ifileUnaligned++;
-    memcpy(f->data + f->pos, buf, len); f->pos += len; *total = len; g_ifileWrites++;
+    memcpy(data + f->pos, buf, len); f->pos += len; *total = len; g_ifileWrites++;
     Sleep(rand() % 3);  /* SD writes take a while */
     if (g_sdStallMs) { int ms = g_sdStallMs; g_sdStallMs = 0; Sleep(ms); }  /* ...and sometimes much longer (the game reading the card) */
     return 0;
-}
-static Result IFile_Read(IFile *f, u64 *total, void *buf, u32 len)
-{
-    if (f->pos + len > f->size) { printf("READ PAST END\n"); exit(3); }
-    memcpy(buf, f->data + f->pos, len); f->pos += len; *total = len; return 0;
 }
 
 /* The DSP's two shared regions (0x1FF50000 and 0x1FF70000), faked */

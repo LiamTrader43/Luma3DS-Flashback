@@ -27,7 +27,9 @@ You need Python 3 and a C compiler for the PC. The end-to-end test needs Windows
 unchanged, into `build/recorder_extracted.c`. It leaves out their `#include`s,
 and every function that isn't on its list of the ones the tests use. The state,
 constants and types are all kept. The tests include that file, with stubs for
-the 3DS's libraries in front of it (`stubs_fuzz.h`, `stubs_e2e.h`).
+the 3DS's libraries in front of it (`stubs_fuzz.h`, `stubs_e2e.h`). Both use
+`stubs_fs.h`, a fake SD card of files in memory, for a recording's files: they
+grow when written past their end, as on the 3DS, while the card has room.
 `asm_standin.h` stands in for the packer's assembly, which asmcheck.py checks on
 its own.
 
@@ -99,6 +101,41 @@ them. The test then leaves every buffer holding exactly what the next capture
 will find, so a recorder that still compared with them would store nothing, and
 be caught. `-DFUZZ_RUNS=40` makes a quick run of it.
 
+**Recording test** (`rectest.c`). A deterministic test of recordings (recording
+until stopped, `FLASHBACK_MODE_RECORDING`), in parts of 2 seconds, on the fake
+SD card. The screens, HID, audio, missed captures, a writer that falls behind
+and a packer that lags are as in the fuzz test, and the producers run in the
+middle of each write. A sixth of the recordings run on a card that fills up
+(as a part's file is made, or part way through a part while the next part's
+file, made ahead, holds the rest), and an eleventh have writes that fail; those
+stop, as the recorder's thread stops them.
+
+The files' room is checked as it's made: the first part's file must be as big
+as a part can get, if the card has room for that. The test asks for steps of
+room ahead (`flashbackRecGrowAhead`) at random, as the writer's thread does when
+it has nothing to write, with 8 KB steps and 8 to 64 KB ahead. A step must only
+be taken with no frames waiting, for the part being written first, and never
+past what's wanted. Every open part's file must keep room for its inputs and
+index, and once the card is full, no file made ahead may still hold room. The
+next part's file must be made ahead for some parts and not for others. No file
+of a part that never started may be left. And on its own, before the runs: a
+card left full by the next part's file made ahead, and a frame past the room
+of the part being written, which must get its room from that file.
+
+Then every part on the card is read the way a reader reads a clip, and must
+show, frame by frame, what was captured:
+- the first screen's picture at every grid slot, and each entry's missed
+  captures;
+- the second screen's pictures in the order they were captured, and only ones
+  from its own part (each part starts with both screens' frames whole);
+- each frame's audio position, the inputs' records, and in its audio ring every
+  audio frame from its first frame up to the next part's.
+
+One after another, the parts must cover the whole recording, with no gap and
+nothing twice. A recording that stopped early must still read right as far as
+it goes, and on a full card no part may go unfinished. `-DREC_RUNS=40` makes a
+quick run of it.
+
 **Compression test** (`huffman.c`). Frames stored as what changed since the one
 before (`flashbackCompressDelta`, and `flashbackSameShare`, which tells how much
 has), and the Huffman codes the recorder packs compressed frames with
@@ -142,10 +179,14 @@ beside a top screen that leaves it no room: its whole frames must get slots of
 their own, and its other frames must not be compressed for nothing. Another is
 recorded with the bottom screen first, busy, and a top screen whose frames
 never fit beside it: then it's the top screen's frames that go unstored, but
-for the whole ones in slots of their own. It writes the clips to `build/out/clip_test1..7.flb` (clip 4 has a beep and a
+for the whole ones in slots of their own. Last, it makes a recording of 11
+seconds in parts of 4, with two menu pauses and the SD card stalling: each part
+is checked as a clip, and one after another their pictures, sound and inputs
+must go on without a gap. It writes the clips to `build/out/clip_test1..7.flb` (clip 4 has a beep and a
 white frame once a second, for checking sync by eye in Flashback Studio; clip 5
 has screens that mostly stay as they are; clips 6 and 7 are the two with a
-screen that has no room), and each one's pictures' fingerprints in a `.txt` next to it,
+screen that has no room), the recording's parts to `build/out/rec_test_part1..3.flb`,
+and each one's pictures' fingerprints in a `.txt` next to it,
 which Flashback Studio's readers can be checked against. It
 runs in real time, so a busy PC can make it fail on timing. If it fails, run it
 again on a quiet PC before looking further.
@@ -181,9 +222,16 @@ sound. It shows how much room for waiting frames the card needs so that
 Flashback never drops a frame. Its sustained test (X) writes like an Old 3DS
 recording Ocarina of Time 3D with a 10-minute buffer, for 12 minutes, once as
 Flashback writes and once with frames back to back, several in one write, and
-shows the write time per frame and the frames dropped, minute by minute. Build
+shows the write time per frame and the frames dropped, minute by minute. Its
+recording test (Y) is for a recording that isn't a loop: it writes the same
+way for 8 minutes each in five layouts (slots as now; frames back to back;
+back to back from 64 KB boundaries; back to back in a file that grows with
+each write, or 64 MB at a time), the growing ones going on in a new file
+halfway, and shows each one's write time, drops and file size, and how long
+the new file took. Build
 it with devkitPro (`make` in `sdtest/`), then run `FlashbackSDTest.3dsx` from
 the Homebrew Launcher. It shows the results and saves them to
-`sd:/flashback_sdtest.txt` (or `flashback_sdtest_sustained.txt`). The runner
+`sd:/flashback_sdtest.txt` (or `flashback_sdtest_sustained.txt`,
+`flashback_sdtest_recording.txt`). The runner
 checks the app's logic on a PC, against a simulated card with regular slow
 stretches (`sdtest/pc/`).

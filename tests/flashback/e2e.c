@@ -16,11 +16,19 @@
    - and a bottom screen that's new at every capture, beside a top screen that
      leaves it no room: its frames mustn't cost the top screen's theirs. And
      the same the other way round, with the bottom screen first (see
-     FlashbackPriority).
+     FlashbackPriority);
+   - and a recording (FLASHBACK_MODE_RECORDING), in parts of a few seconds
+     here, with menu pauses and the SD card stalling.
    Then the saved clips are parsed like a reader would and checked: every
    picture a clip shows, on both screens, must be one that was captured, in
-   order, and the sound in step with it. */
+   order, and the sound in step with it. So is each part of the recording,
+   and one after another, they go on without a gap, in pictures and sound. */
 #include "stubs_e2e.h"
+/* A recording's parts: a few seconds each here, their files growing a
+   megabyte at a time */
+#define FLASHBACK_PART_SECONDS 4
+#define FLASHBACK_REC_STEP (1024 * 1024)
+#define FLASHBACK_REC_AHEAD (4 * 1024 * 1024)
 /* What became of the second screen's frames as they were packed (see
    flashbackPackFrame; here it's captured with every frame): not stored, and of
    those, compressed for nothing; and stored whole in a slot of their own. */
@@ -316,6 +324,7 @@ typedef struct {
 } Pictures;
 #define MAX_ENTRIES 4096
 static u32 g_entryId[MAX_ENTRIES];          /* the top screen's picture at each entry shown */
+static int g_partCheck;                     /* check() reads a recording's part: 1, or 2 for its last */
 static Pictures g_lastPictures;             /* (from check()) */
 /* With this set, readPictures writes a line for each entry shown instead of
    printing: how many frames it's shown for, and each screen's picture's
@@ -441,8 +450,11 @@ static void check(const char *name, const u8 *clip, u32 size, int expectJumps)
     u32 rateMhz = rd32(ai), aoff = rd32(ai + 8), cap = rd32(ai + 12), first = rd32(ai + 16), end = rd32(ai + 20), missed = rd32(ai + 24);
     printf("%s: version %x, %u frames (%u stored), stride %u, audio: rate %u mHz, ring %u samples, held %u..%u, missed %u\n",
            name, version, frames, entries, stride, rateMhz, cap, first, end, missed);
-    /* (positions count from a whole number of rings back: 'first' is 0 only if the ring holds everything since it started) */
-    if (end - first != (first == 0 ? end : cap - FLASHBACK_AUDIO_CHUNK_FRAMES * 160) || end > 3 * cap) FAIL("held range\n");
+    /* (positions count from a whole number of rings back: 'first' is 0 only if the ring holds everything since it started;
+       a recording's part holds its own audio, from its first frame's on, less than its ring) */
+    if (g_partCheck ? first % 160 != 0 || end < first || end - first > cap || first >= cap
+                    : end - first != (first == 0 ? end : cap - FLASHBACK_AUDIO_CHUNK_FRAMES * 160) || end > 3 * cap)
+        FAIL("held range\n");
     if (version != (FLASHBACK_CLIP_VERSION_AUDIO | FLASHBACK_CLIP_HUFFMAN | FLASHBACK_CLIP_SCREENS) || magic_check(t) ||
         indexOffset + entries * 24 + 32 + 48 != size)
         FAIL("layout\n");
@@ -469,7 +481,7 @@ static void check(const char *name, const u8 *clip, u32 size, int expectJumps)
             if (i > 0 && in[i].circleX < in[i - 1].circleX) { FAIL("inputs: frame %u out of order\n", i); break; }
             if (i > 0 && in[i].circleX > in[i - 1].circleX + 1) inputJumps++;
         }
-        if (in[frames - 1].circleX != (s16)(g_hidN & 0x7FFF)) FAIL("inputs: the last frame's aren't the newest\n");
+        if (g_partCheck != 1 && in[frames - 1].circleX != (s16)(g_hidN & 0x7FFF)) FAIL("inputs: the last frame's aren't the newest\n");
         if (expectJumps >= 0 && (int)inputJumps > expectJumps) FAIL("inputs: %u jumps, more than the pauses\n", inputJumps);
     }
     printf("  inputs: %u records, %u jumps (menu pauses)\n", frames, inputJumps);
@@ -560,7 +572,7 @@ int main(void)
     }
 
     /* 200x120 and 160x120, the top screen first, 30 fps, 10 s, audio */
-    flashbackApplyFormat(FLASHBACK_RES_HALF, FLASHBACK_SCREENS_BOTH, FLASHBACK_PRIORITY_TOP, 2, 10, true);
+    flashbackApplyFormat(FLASHBACK_RES_HALF, FLASHBACK_SCREENS_BOTH, FLASHBACK_PRIORITY_TOP, 2, 10, true, FLASHBACK_MODE_FLASHBACK);
     printf("ring: audio %u frames (%u bytes), video %u slots of %u; memory %u bytes\n",
            g_audioCapFrames, g_audioBytes, g_ringSlots, g_slotStride, g_memSize);
     flashbackUseMem(calloc(1, g_memSize));
@@ -769,7 +781,7 @@ int main(void)
        in a slot of its own every FLASHBACK_KEY_SLOTS slots, and they aren't
        compressed for nothing either. */
     {
-        flashbackApplyFormat(FLASHBACK_RES_HALF, FLASHBACK_SCREENS_BOTH, FLASHBACK_PRIORITY_BOTTOM, 2, 10, true);
+        flashbackApplyFormat(FLASHBACK_RES_HALF, FLASHBACK_SCREENS_BOTH, FLASHBACK_PRIORITY_BOTTOM, 2, 10, true, FLASHBACK_MODE_FLASHBACK);
         flashbackUseMem(calloc(1, g_memSize));  /* (the memory from before isn't freed: the threads are only idle) */
         flashbackNewRing(); flashbackAudioReset();
         flashbackInputReset();
@@ -803,14 +815,119 @@ int main(void)
         free(clip13);
     }
 
-    printf("wrote out/clip_test1..7.flb (clip 4: a beep and white frames once a second; clip 5: screens that mostly stay as they are;\n"
-           "  clip 6: a busy bottom screen with slots of its own; clip 7: the bottom screen first), and each one's pictures'\n"
-           "  fingerprints in a .txt next to it\n");
+    /* 14: a recording (FLASHBACK_MODE_RECORDING), 11 s in parts of
+       FLASHBACK_PART_SECONDS, with two menu pauses (the game frozen) and the
+       SD card stalling for 0.8 s. Each part is a clip, checked as one; and
+       one after another, the top screen's pictures go on with the next one
+       captured, and the inputs with the next reading. The sound where a part
+       starts is in the part before too, at the same place in its ring (so a
+       reader joins the two without a gap), and the part before's last frame
+       lasts until about then (a capture's timing varies by a few ms). */
+    long unalignedBefore = g_ifileUnaligned;
+    {
+        flashbackApplyFormat(FLASHBACK_RES_HALF, FLASHBACK_SCREENS_BOTH, FLASHBACK_PRIORITY_TOP, 2, 10, true, FLASHBACK_MODE_RECORDING);
+        flashbackUseMem(calloc(1, g_memSize));
+        /* (as flashbackStart) */
+        if (flashbackRecStart(1) != 0) FAIL("the recording didn't start\n");
+        flashbackNewRing(); flashbackAudioReset();
+        flashbackInputReset();
+        g_writeFailed = false;
+        Events ev14 = { { 2.0, 7.5 }, { 2.4, 7.8 }, 0, 0, 0, 0, 0, 5.0 };
+        ev14.freeze = true;
+        long setSizes0 = g_fakeSetSizes;
+        record(11.0, &ev14);
+        u32 grid = flashbackInputSlots();
+        /* (as flashbackStop) */
+        flashbackDrainCaptures();
+        g_recAudioSettled = UINT32_MAX;
+        flashbackAudioPause();
+        flashbackDrainWrites();
+        flashbackRecEnd();
+        printf("recording: %u parts, %d frames in %u files, %ld file size changes\n", g_recParts, (int)g_lastSaveResult,
+               g_lastSaveParts, g_fakeSetSizes - setSizes0);
+        if (g_writeFailed || g_lastSaveParts != g_recParts || g_recParts < 3 || g_lastSaveResult != (s32)grid)
+            FAIL("the recording: %u parts started, %u saved, %d frames of %u\n", g_recParts, g_lastSaveParts, (int)g_lastSaveResult, grid);
 
-    printf("SD writes: %ld, not sector aligned: %ld\n", g_ifileWrites, g_ifileUnaligned);
-    if (g_ifileUnaligned) FAIL("unaligned writes\n");
+        u32 lastId = 0, lastSample = 0, lastReading = 0, total = 0;
+        const u8 *lastData = NULL;
+        int seamMax = 0;
+        for (u32 p = 0; p < g_recParts; p++)
+        {
+            char path[96], name[64];
+            flashbackRecPath(path, p);
+            FakeFile *f = fakeFind(path);
+            if (f == NULL) { FAIL("part %u is missing\n", p); continue; }
+            snprintf(name, sizeof name, "recording, part %u", p + 1);
+            g_partCheck = p + 1 < g_recParts ? 1 : 2;
+            check(name, f->data, (u32)f->size, 2);
+            g_partCheck = 0;
+            const u8 *t = f->data + f->size - 48;
+            u32 entries = rd32(t + 28), frames = rd32(t + 32), indexOffset = rd32(t + 36), inputOffset = rd32(t + 40);
+            const u8 *ai = f->data + indexOffset + entries * 24;
+            u32 cap = rd32(ai + 12), fps = rd32(t + 16);
+            double spf = (double)SYSCLOCK_ARM11 / (fps * 8192.0);
+            total += frames;
+            /* where it starts, against where the part before ended: the next picture, sample and reading
+               (its first entry may be the second screen's whole frame in a slot of its own, shown for no time) */
+            u32 firstShown = 0;
+            while (firstShown < entries && rd32(f->data + indexOffset + firstShown * 24 + 12) == 0) firstShown++;
+            if (firstShown > 1) FAIL("part %u starts with %u entries that aren't shown\n", p, firstShown);
+            const u8 *e0 = f->data + indexOffset + firstShown * 24;
+            u32 firstPos = rd32(e0 + 16);
+            const s16 *smp = (const s16 *)(f->data + (u64)(firstPos % cap) * 4);
+            u32 firstSample = (u16)smp[0] | (u32)(smp[1] & 0x7FFF) << 16;
+            u32 firstReading = (u16)((const FlashbackInput *)(f->data + inputOffset + 16))[0].circleX;
+            if (p > 0)
+            {
+                if (g_entryId[firstShown] != lastId + 1) FAIL("part %u starts with picture %u, after %u\n", p, g_entryId[firstShown], lastId);
+                /* (the same sample at the same place in the part before's ring, which holds it) */
+                const s16 *before = (const s16 *)(lastData + (u64)(firstPos % cap) * 4);
+                u32 there = (u16)before[0] | (u32)(before[1] & 0x7FFF) << 16;
+                if (!(smp[1] & 0x8000) || !(before[1] & 0x8000) || there != firstSample)
+                    FAIL("part %u's first sound (sample %u) isn't in the part before (%u there)\n", p, firstSample, there);
+                if (firstSample + 330 < lastSample || firstSample > lastSample + 330)
+                    FAIL("part %u's sound starts at sample %u, %d after the part before's last frame's ends\n", p, firstSample,
+                         (int)(firstSample - lastSample));
+                seamMax = abs((int)(firstSample - lastSample)) > seamMax ? abs((int)(firstSample - lastSample)) : seamMax;
+                if (firstReading != lastReading + 1 && firstReading != lastReading) FAIL("part %u's inputs start at reading %u, after %u\n", p, firstReading, lastReading);
+            }
+            /* ...and where it ends: its last picture, the sample after its last frame's sound, its last reading */
+            u32 last = entries - 1;
+            while (last > 0 && g_entryId[last] == 0) last--;
+            lastId = g_entryId[last];
+            const u8 *el = f->data + indexOffset + (entries - 1) * 24;
+            u32 endPos = rd32(el + 16) + (u32)(rd32(el + 12) * spf);
+            const s16 *ls = (const s16 *)(f->data + (u64)((endPos - 1) % cap) * 4);
+            lastSample = ((u16)ls[0] | (u32)(ls[1] & 0x7FFF) << 16) + 1;
+            lastReading = (u16)((const FlashbackInput *)(f->data + inputOffset + 16))[frames - 1].circleX;
+            lastData = f->data;
+            snprintf(name, sizeof name, "out/rec_test_part%u.flb", p + 1);
+            FILE *o = fopen(name, "wb");
+            fwrite(f->data, 1, (size_t)f->size, o);
+            fclose(o);
+            Pictures pics;
+            snprintf(name, sizeof name, "out/rec_test_part%u.txt", p + 1);
+            g_fingerprints = fopen(name, "w");
+            readPictures(name, f->data, (u32)f->size, &pics);
+            fclose(g_fingerprints);
+            g_fingerprints = NULL;
+        }
+        if (total != grid) FAIL("the recording's parts have %u frames, of %u grid slots\n", total, grid);
+        printf("  where a part starts, its sound is %d samples (%.1f ms) at most from where the part before's last frame's ends\n",
+               seamMax, seamMax / 32.7285);
+    }
+
+    printf("wrote out/clip_test1..7.flb (clip 4: a beep and white frames once a second; clip 5: screens that mostly stay as they are;\n"
+           "  clip 6: a busy bottom screen with slots of its own; clip 7: the bottom screen first), and out/rec_test_part1..%u.flb\n"
+           "  (a recording's parts), each with its pictures' fingerprints in a .txt next to it\n", g_recParts);
+
+    /* (each of a recording's parts ends with its index's last piece, which ends where the file does) */
+    printf("SD writes: %ld, not sector aligned: %ld (%ld of them a recording's, %u parts)\n", g_ifileWrites, g_ifileUnaligned,
+           g_ifileUnaligned - unalignedBefore, g_recParts);
+    if (unalignedBefore != 0 || g_ifileUnaligned - unalignedBefore > (long)g_recParts) FAIL("unaligned writes\n");
 
     preTerminationRequested = true;
+    g_active = false;       /* (as flashbackStop leaves it: the writer thread finishes then) */
     g_dspStop = true;
     pthread_join(aud, NULL);
     LightEvent_Signal(&g_packEvent);

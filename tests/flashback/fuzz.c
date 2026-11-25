@@ -833,7 +833,8 @@ int main(void)
         isN3DS = rand() % 4 != 0;   /* (an Old 3DS a quarter of the time: no Huffman codes, nor memory for them) */
         bool both = rand() % 3 != 0;
         u32 priority = rand() % FLASHBACK_PRIORITY_COUNT;
-        flashbackApplyFormat(rand() % 2, both ? FLASHBACK_SCREENS_BOTH : FLASHBACK_SCREENS_TOP, priority, rand() % 3, seconds, audio);
+        flashbackApplyFormat(rand() % 2, both ? FLASHBACK_SCREENS_BOTH : FLASHBACK_SCREENS_TOP, priority, rand() % 3, seconds, audio,
+                             FLASHBACK_MODE_FLASHBACK);
         /* tiny frames, so the video ring stays small (the audio ring is real
            size); a slot as big as the top screen's frame as it is, or twice
            that (then the bottom screen's always finds room) */

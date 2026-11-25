@@ -370,7 +370,8 @@ static bool flashbackCaptureScreen(bool top, bool first, u16 *dst, u32 w, u32 h)
 //
 // While the second screen's whole frame is due (g_secKeyDue: the ring's first
 // frame, and every FLASHBACK_KEY_SLOTS slots) it's taken with this frame
-// regardless, so that a clip doesn't start without it.
+// regardless, so that a clip doesn't start without it; and with the frame that
+// starts a recording's part (g_recSecondDue: see flashbackCaptureNext).
 bool flashbackCapture(u16 *first, u16 *second, bool *secondOk)
 {
     g_capWaited = 0;
@@ -384,7 +385,7 @@ bool flashbackCapture(u16 *first, u16 *second, bool *secondOk)
     }
 
     *secondOk = false;
-    bool due = g_secKeyDue;
+    bool due = g_secKeyDue || g_recSecondDue;
     if (!isN3DS && !due && g_secondGap + 1 < FLASHBACK_BOTTOM_MAX_GAP)
     {
         g_secondGap++;      // (not with this frame)

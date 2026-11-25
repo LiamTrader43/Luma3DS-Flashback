@@ -221,6 +221,15 @@ static u32 flashbackAudioSampleOf(u32 frame)
 //   - The trailer's last word is the bottom screen's frames' width | height
 //     << 16 (0: none); its width and height are the top screen's.
 //   - The ring has more slots than the clip has frames (flashbackRingSlots).
+//
+// A recording's files ("parts": see "Recordings" in flashback_record.c) are
+// clips of this kind too, but for where their frames are: one after another
+// (each from a 512-byte boundary), not each in a slot of its own. Their index
+// says where, as any clip's does. A part's first entry has both screens' frames
+// whole (or the first two, the second screen's in a slot of its own), and its
+// audio ring holds its audio from its first frame on. The parts of one
+// recording are <name>_part01.flb, _part02.flb and so on, each going on from
+// where the one before ends.
 
 #define FLASHBACK_CLIP_MAGIC            0x4B424C46  // "FLBK"
 #define FLASHBACK_CLIP_VERSION          1
@@ -342,6 +351,151 @@ u32 flashbackClipTailMax(u32 frames)
     return sizeof(FlashbackClipInputs) + frames * sizeof(FlashbackInput) +
            flashbackRingSlots(frames, g_botBytes != 0) * FLASHBACK_CLIP_ENTRY_SIZE +
            sizeof(FlashbackClipAudioInfo) + sizeof(FlashbackClipTrailer);
+}
+
+// ---------------------------------------------------------------------------
+// A recording's parts
+// ---------------------------------------------------------------------------
+
+// The most room a recording's part's inputs and index can take: it lasts its
+// length, and a second more at most (see flashbackCaptureNext).
+u32 flashbackPartTailMax(void)
+{
+    return flashbackClipTailMax(g_frames + g_fps);
+}
+
+// A part's inputs and index are written out through FLASHBACK_REC_TAIL_BUF of
+// memory, a bufferful at a time.
+typedef struct FlashbackTailOut {
+    IFile *file;
+    u8 *buf;
+    u32 used;
+    bool ok;
+} FlashbackTailOut;
+
+static void flashbackTailFlush(FlashbackTailOut *o)
+{
+    u64 total;
+    if (o->used != 0 && o->ok)
+        o->ok = R_SUCCEEDED(IFile_Write(o->file, &total, o->buf, o->used, 0)) && total == o->used;
+    o->used = 0;
+}
+
+// Where the next 'len' bytes go (after what's in the buffer is written out, if
+// they don't fit).
+static u8 *flashbackTailRoom(FlashbackTailOut *o, u32 len)
+{
+    if (o->used + len > FLASHBACK_REC_TAIL_BUF)
+        flashbackTailFlush(o);
+    u8 *at = o->buf + o->used;
+    o->used += len;
+    return at;
+}
+
+// Makes a recording's part, its frames written to 'file', a clip (writer
+// thread): writes its inputs, index, audio info and trailer after the frames,
+// in the clip format above, as a save does. Its index has where each slot's
+// frames are in the file (g_slotOffset), and every slot is shown: a part
+// starts with both screens' frames whole (flashbackPackFrame). After a failed
+// write (the SD card full), it ends with the last slot written before it. The
+// file grew ahead of the frames (see flashbackRecRoom): it's cut back to them
+// first. Returns the part's frames (copies included), or 0 if writing failed,
+// or it has none.
+u32 flashbackWritePartTail(IFile *file, const FlashbackPartTail *t)
+{
+    u32 frames = 0, end = t->firstSlot;
+    for (; end != t->endSlot && g_slotOffset[end] != UINT32_MAX; end = (end + 1) % g_ringSlots)
+        frames += flashbackSlotShownFor(end);
+    if (frames == 0)
+        return 0;
+
+    // Positions in its audio ring count from a whole number of rings before
+    // its first audio frame (as in a clip: see flashbackAudioBase). (A part
+    // that started as recording stopped can have none: its audio is then
+    // where its first frame is, and ends there.)
+    u32 audioFirst = t->audioFirst, audioEnd = t->audioEnd;
+    if (audioEnd == 0)
+        audioFirst = audioEnd = g_slotAudioFrame[t->firstSlot];
+    u32 base = g_audio ? audioFirst / g_audioCapFrames * g_audioCapFrames : 0;
+
+    // Its inputs: a record for each of its frames, from the grid slot it
+    // started at, if they're all still there (they always are: see
+    // FLASHBACK_REC_INPUT_EXTRA_SECONDS).
+    u32 now = flashbackInputSlots();
+    bool inputs = now - t->gridFirst >= frames && now - t->gridFirst < g_inputFrames;
+    u32 inputSize = inputs ? sizeof(FlashbackClipInputs) + frames * sizeof(FlashbackInput) : 0;
+
+    FlashbackTailOut o = { file, g_mem + g_recTailOffset, 0, R_SUCCEEDED(IFile_SetSize(file, t->dataEnd)) };
+    file->pos = t->dataEnd;
+    if (inputs)
+    {
+        FlashbackClipInputs *h = (FlashbackClipInputs *)flashbackTailRoom(&o, sizeof(*h));
+        h->magic = FLASHBACK_CLIP_INPUT_MAGIC;
+        h->version = FLASHBACK_CLIP_INPUT_VERSION;
+        h->count = frames;
+        h->recordSize = sizeof(FlashbackInput);
+        for (u32 done = 0; done < frames; )
+        {
+            u32 n = (FLASHBACK_REC_TAIL_BUF - o.used) / sizeof(FlashbackInput);
+            if (n == 0)
+            {
+                flashbackTailFlush(&o);
+                continue;
+            }
+            if (n > frames - done)
+                n = frames - done;
+            FlashbackInput *dst = (FlashbackInput *)flashbackTailRoom(&o, n * sizeof(FlashbackInput));
+            if (!flashbackInputCopy(t->gridFirst + done, n, dst))
+                memset(dst, 0, n * sizeof(*dst));
+            done += n;
+        }
+    }
+
+    u32 entries = 0;
+    for (u32 s = t->firstSlot; s != end; s = (s + 1) % g_ringSlots, entries++)
+    {
+        u32 *entry = (u32 *)flashbackTailRoom(&o, FLASHBACK_CLIP_ENTRY_SIZE);
+        u32 copies = flashbackSlotShownFor(s), audioFrame = g_slotAudioFrame[s];
+        entry[0] = g_slotOffset[s];
+        entry[1] = g_slotLen[s];
+        entry[2] = g_slotBotLen[s];
+        entry[3] = copies;
+        entry[4] = !g_audio || copies == 0 || audioFrame < base ? 0 : (audioFrame - base) * FLASHBACK_AUDIO_FRAME_SAMPLES;
+        entry[5] = (g_slotFlags[s] & FLASHBACK_FRAME_STORED) | flashbackMissedOf(s, copies) << 16;
+    }
+
+    if (g_audio)
+    {
+        FlashbackClipAudioInfo *a = (FlashbackClipAudioInfo *)flashbackTailRoom(&o, sizeof(*a));
+        memset(a, 0, sizeof(*a));
+        a->sampleRate = FLASHBACK_AUDIO_RATE_MHZ;
+        a->channels = 2;
+        a->bitsPerSample = 16;
+        a->offset = 0;
+        a->capacity = g_audioCapFrames * FLASHBACK_AUDIO_FRAME_SAMPLES;
+        a->first = (audioFirst - base) * FLASHBACK_AUDIO_FRAME_SAMPLES;
+        a->end = (audioEnd - base) * FLASHBACK_AUDIO_FRAME_SAMPLES;
+        a->missed = t->audioMissed;
+        a->full = t->audioFull;
+    }
+
+    FlashbackClipTrailer *tr = (FlashbackClipTrailer *)flashbackTailRoom(&o, sizeof(*tr));
+    memset(tr, 0, sizeof(*tr));
+    tr->magic = FLASHBACK_CLIP_MAGIC;
+    tr->version = (g_audio ? FLASHBACK_CLIP_VERSION_AUDIO : FLASHBACK_CLIP_VERSION) | FLASHBACK_CLIP_HUFFMAN |
+                  FLASHBACK_CLIP_SCREENS;
+    tr->width = g_w;
+    tr->height = g_h;
+    tr->fps = g_fps;
+    tr->slotStride = g_slotStride;
+    tr->slotBytes = g_slotBytes;
+    tr->entryCount = entries;
+    tr->frameCount = frames;
+    tr->indexOffset = t->dataEnd + inputSize;
+    tr->inputOffset = inputs ? t->dataEnd : 0;
+    tr->bottomSize = g_botW | g_botH << 16;
+    flashbackTailFlush(&o);
+    return o.ok ? frames : 0;
 }
 
 // Saves the clip by turning the ring file into it, then starts a fresh ring.

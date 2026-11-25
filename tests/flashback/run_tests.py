@@ -84,6 +84,8 @@ def main():
     if built:
         step('fuzz test', lambda: compile_c(args.cc, 'fuzz', [os.path.join(HERE, 'fuzz.c'), os.path.join(HERE, 'decode.c')], inc)
              and run([os.path.join(BUILD, 'fuzz' + EXE)], cwd=BUILD)[0])
+        step('recording test', lambda: compile_c(args.cc, 'rectest', [os.path.join(HERE, 'rectest.c'), os.path.join(HERE, 'decode.c')], inc)
+             and run([os.path.join(BUILD, 'rectest' + EXE)], cwd=BUILD)[0])
         step('compression test', lambda: compile_c(args.cc, 'huffman', [os.path.join(HERE, 'huffman.c'),
                                                                  os.path.join(HERE, 'decode.c')], inc)
              and run([os.path.join(BUILD, 'huffman' + EXE)], cwd=BUILD)[0])

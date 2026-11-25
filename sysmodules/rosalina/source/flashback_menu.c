@@ -47,15 +47,16 @@
 // seconds. Older files still load. (Which screens are recorded, and which
 // comes first, went into bytes that version 5 always had 0 in, the top screen
 // only and the top screen first: no new version, so a build from before them
-// still loads these files. Audio is always recorded now: the byte that said so
-// is always 1, for such a build.)
+// still loads these files. So did recording until stopped, in the byte that
+// was always 0, Flashback mode. Audio is always recorded now: the byte that
+// said so is always 1, for such a build.)
 #define FLASHBACK_SETTINGS_VERSION  5
 
 typedef struct FlashbackSettings {
     u32 magic;
     u16 version;
     u16 size;           // sizeof(FlashbackSettings), so newer versions can append fields
-    u8  enabled;        // unused (always 0): recording is always off at boot
+    u8  mode;           // FlashbackMode (before: always 0; recording is always off at boot)
     u8  res;            // FlashbackResolution
     u8  fpsIdx;         // index into g_fpsChoices
     u8  screens;        // FlashbackScreens (version 5; before: the save format, when BMP frames were one)
@@ -80,7 +81,7 @@ static FlashbackSettings flashbackCurrentSettings(void)
     s.magic = FLASHBACK_SETTINGS_MAGIC;
     s.version = FLASHBACK_SETTINGS_VERSION;
     s.size = sizeof(s);
-    s.enabled = 0;      // not remembered, so toggling recording doesn't rewrite the file
+    s.mode = (u8)g_wantMode;     // (whether recording is on isn't remembered, so toggling it doesn't rewrite the file)
     s.res = (u8)g_wantRes;
     s.screens = (u8)g_wantScreens;
     s.fpsIdx = (u8)g_wantFpsIdx;
@@ -131,6 +132,8 @@ void flashbackLoadSettings(void)
         g_wantFpsIdx = s.fpsIdx;
     if (s.version >= 5 && total >= sizeof(s) && s.priority < FLASHBACK_PRIORITY_COUNT)
         g_wantPriority = s.priority;
+    if (s.mode < FLASHBACK_MODE_COUNT)
+        g_wantMode = s.mode;
     // Re-checked in case the Rosalina menu combo was changed since.
     if (flashbackCheckCombo(s.saveCombo) == NULL)
         g_saveCombo = s.saveCombo;
@@ -278,6 +281,15 @@ static void flashbackMsText(char *out, u32 us)
         sprintf(out, "%lu", us / 1000);
 }
 
+// Writes a length of time as m:ss, or h:mm:ss from an hour.
+static void flashbackTimeText(char *out, u32 seconds)
+{
+    if (seconds < 3600)
+        sprintf(out, "%lu:%02lu", seconds / 60, seconds % 60);
+    else
+        sprintf(out, "%lu:%02lu:%02lu", seconds / 3600, seconds / 60 % 60, seconds % 60);
+}
+
 static void FlashbackMenu_ChangeLength(void);
 
 // The Flashback screen is redrawn a few times a second, in place: Rosalina
@@ -346,7 +358,7 @@ static u32 flashbackDrawLines(u32 posY, u32 color, const char *fmt, ...)
 void FlashbackMenu_Show(void)
 {
     bool sdMode = flashbackIsSdMode();
-    char comboStr[128], clipSize[16], captureMs[12], compressMs[12], writeMs[12];
+    char comboStr[128], clipSize[16], captureMs[12], compressMs[12], writeMs[12], timeText[16];
     FlashbackSettings before = flashbackCurrentSettings();
 
     do
@@ -358,8 +370,9 @@ void FlashbackMenu_Show(void)
         u32 seconds = g_wantSeconds;
         u32 frames = seconds * fps;
         bool audio = flashbackAudioWanted();
+        bool recording = g_wantMode == FLASHBACK_MODE_RECORDING;
         bool applied = res == g_res && screens == g_screens && flashbackPriorityWanted() == g_priority &&
-                       g_wantFpsIdx == g_fpsIdx && seconds == g_seconds && audio == g_audio;
+                       g_wantFpsIdx == g_fpsIdx && seconds == g_seconds && audio == g_audio && g_wantMode == g_mode;
 
         Draw_Lock();
         g_screenBlankFrom = 0;
@@ -377,8 +390,11 @@ void FlashbackMenu_Show(void)
                                   screens == FLASHBACK_SCREENS_BOTH ? "both" : "top");
         // (With the size of a saved clip of the full length.)
         flashbackClipSizeText(clipSize, seconds);
-        posY = flashbackDrawLines(posY, COLOR_WHITE, "Frame rate: %lu fps   Length: %lu s (%s)\n",
-                                  fps, seconds, clipSize);
+        if (recording)
+            posY = flashbackDrawLines(posY, COLOR_WHITE, "Frame rate: %lu fps   Length: until stopped\n", fps);
+        else
+            posY = flashbackDrawLines(posY, COLOR_WHITE, "Frame rate: %lu fps   Length: %lu s (%s)\n",
+                                      fps, seconds, clipSize);
         // (Which screen comes first when there isn't the time or the room for both: see FlashbackPriority.)
         posY = flashbackDrawLines(posY, COLOR_WHITE, "Priority:   %s\n\n",
                                   screens != FLASHBACK_SCREENS_BOTH ? "top screen (the only one recorded)" :
@@ -387,16 +403,28 @@ void FlashbackMenu_Show(void)
         // Counted the same way a save would be: frame times in the clip, and
         // how many of those are dropped frames filled with a copy (not the ones
         // where the screens hadn't changed, which aren't stored either).
+        // (A recording: how long it is so far, and how many files that's in.)
         u32 buffered = 0, dropped = 0;
-        if (applied && g_active)
+        if (applied && g_active && recording)
+        {
+            buffered = flashbackInputSlots();
+            dropped = g_recMissed;
+        }
+        else if (applied && g_active)
         {
             FlashbackClipPlan plan = flashbackPlanClip();
             buffered = plan.frames;
             dropped = plan.missed;
         }
 
-        posY = flashbackDrawLines(posY, COLOR_WHITE, "Buffered:  %lu / %lu frames, %lu dropped\n",
-                                  buffered, frames, dropped);
+        flashbackTimeText(timeText, buffered / fps);
+        if (recording && applied && g_active)
+            posY = flashbackDrawLines(posY, COLOR_WHITE, "Recorded:  %s (file %lu), %lu dropped\n", timeText, g_recParts, dropped);
+        else if (recording)
+            posY = flashbackDrawLines(posY, COLOR_WHITE, "Recorded:  %s\n", timeText);
+        else
+            posY = flashbackDrawLines(posY, COLOR_WHITE, "Buffered:  %lu / %lu frames, %lu dropped\n",
+                                      buffered, frames, dropped);
         if (!g_audioRunning)
             posY = flashbackDrawLines(posY, COLOR_WHITE, "Rate:      %lu.%lu / %lu fps   audio: failed\n",
                                       g_statFpsX10 / 10, g_statFpsX10 % 10, fps);
@@ -419,6 +447,13 @@ void FlashbackMenu_Show(void)
             posY = flashbackDrawLines(posY, COLOR_WHITE, "Saving...\n");
         else if (recordError != NULL)
             posY = flashbackDrawLines(posY, COLOR_RED, "%s\n", recordError);
+        else if (g_lastSaveResult > 0 && g_lastSaveParts != 0)
+        {
+            // (A recording: how long, and the first of its files.)
+            flashbackTimeText(timeText, g_lastSaveSeconds);
+            posY = flashbackDrawLines(posY, COLOR_GREEN, "Saved %s in %lu file%s in " FLASHBACK_DIR ":\n%s\n",
+                                      timeText, g_lastSaveParts, g_lastSaveParts == 1 ? "" : "s", g_lastClip);
+        }
         else if (g_lastSaveResult > 0)
             posY = flashbackDrawLines(posY, COLOR_GREEN, "Saved %ld frames in %lu.%lus to\n%s\n", g_lastSaveResult,
                                       g_lastSaveMs / 1000, (g_lastSaveMs / 100) % 10, g_lastClip);
@@ -426,12 +461,17 @@ void FlashbackMenu_Show(void)
             posY = flashbackDrawLines(posY, COLOR_RED, "Save failed (%ld).\n", g_lastSaveResult);
 
         posY += 10;
-        posY = flashbackDrawLines(posY, COLOR_WHITE, "A: recording on/off   X: save clip now   B: back\n");
+        if (recording)
+            posY = flashbackDrawLines(posY, COLOR_WHITE, "A: start/stop recording   B: back\n");
+        else
+            posY = flashbackDrawLines(posY, COLOR_WHITE, "A: recording on/off   X: save clip now   B: back\n");
         posY = flashbackDrawLines(posY, COLOR_WHITE, "Y: resolution   Left/Right: fps   L/R: length\n");
         posY = flashbackDrawLines(posY, COLOR_WHITE, "Start: priority   Select: hotkey   Up: screens\n");
-        posY = flashbackDrawLines(posY, COLOR_WHITE, "Off or changing a setting above clears the buffer.\n\n");
+        posY = flashbackDrawLines(posY, COLOR_WHITE, recording ? "Changing a setting above ends the recording.\n\n"
+                                                               : "Off or changing a setting above clears the buffer.\n\n");
         LumaConfig_ConvertComboToString(comboStr, g_saveCombo);
-        flashbackDrawLines(posY, COLOR_WHITE, "In game: %s saves a clip.", comboStr);
+        flashbackDrawLines(posY, COLOR_WHITE, recording ? "In game: %s starts/stops recording." : "In game: %s saves a clip.",
+                           comboStr);
         flashbackBlankRows(g_screenBlankFrom, SCREEN_BOT_HEIGHT);
 
         Draw_FlushFramebuffer();
@@ -445,7 +485,7 @@ void FlashbackMenu_Show(void)
             g_enabled = !g_enabled;
             g_recordError = NULL;
         }
-        else if ((pressed & KEY_X) && !busy)
+        else if ((pressed & KEY_X) && !busy && !recording)
         {
             g_saveFromHotkey = false;
             g_saveRequested = true;
@@ -475,8 +515,9 @@ void FlashbackMenu_Show(void)
         flashbackSaveSettings();
 }
 
-// The clip length screen: the length in seconds, set a digit at a time.
-// (Drawn in place, like the Flashback screen.)
+// The clip length screen: the length in seconds, set a digit at a time, or
+// "until stopped": a recording (FLASHBACK_MODE_RECORDING). (Drawn in place,
+// like the Flashback screen.)
 static void FlashbackMenu_ChangeLength(void)
 {
     u32 digits[3] = { g_wantSeconds / 100, g_wantSeconds / 10 % 10, g_wantSeconds % 10 };
@@ -502,6 +543,9 @@ static void FlashbackMenu_ChangeLength(void)
         u32 posY = flashbackDrawLines(30, COLOR_WHITE, "How many seconds Flashback keeps, and saves\nas a clip: %lu to %lu (%lu minutes).\n\n",
                                       (u32)FLASHBACK_MIN_SECONDS, (u32)FLASHBACK_MAX_SECONDS,
                                       (u32)FLASHBACK_MAX_SECONDS / 60);
+        posY = flashbackDrawLines(posY, COLOR_WHITE, "Or until stopped: a recording of everything\nfrom when it starts until it stops, in files\nof up to %lu minutes.%s\n\n",
+                                  (u32)FLASHBACK_PART_SECONDS / 60,
+                                  g_wantMode == FLASHBACK_MODE_RECORDING ? " (Now: until stopped.)" : "");
 
         // The digits apart, the one being set in green with a mark under it.
         u32 lengthY = posY;
@@ -523,7 +567,7 @@ static void FlashbackMenu_ChangeLength(void)
 
         posY += 10;
         posY = flashbackDrawLines(posY, COLOR_WHITE, "Up/Down: change the digit   Left/Right: move\n");
-        flashbackDrawLines(posY, COLOR_WHITE, "A: use this length   B: back, unchanged");
+        flashbackDrawLines(posY, COLOR_WHITE, "A: use this length  Y: until stopped  B: back");
         flashbackBlankRows(g_screenBlankFrom, SCREEN_BOT_HEIGHT);
 
         Draw_FlushFramebuffer();
@@ -543,6 +587,12 @@ static void FlashbackMenu_ChangeLength(void)
         else if ((pressed & KEY_A) && valid)
         {
             g_wantSeconds = seconds;
+            g_wantMode = FLASHBACK_MODE_FLASHBACK;
+            return;
+        }
+        else if (pressed & KEY_Y)
+        {
+            g_wantMode = FLASHBACK_MODE_RECORDING;
             return;
         }
         else if (pressed & KEY_B)
